@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { Volume2, Plus, Search, Trash2, FolderPlus, Upload } from 'lucide-react';
+import { Volume2, Plus, Search, Trash2, FolderPlus, Upload, Sparkles } from 'lucide-react';
 import { useVocu } from '@/context/VocuContext';
 import { parseVocabText } from '@/lib/vocabFileParser';
 
@@ -25,6 +25,32 @@ export default function VocabTab() {
   });
   const [newDeckName, setNewDeckName] = useState('');
   const [newDeckDesc, setNewDeckDesc] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+
+  const handleAiFill = async () => {
+    if (!newWord.word.trim() || aiLoading) return;
+    setAiLoading(true);
+    try {
+      const res = await fetch('/api/gemini', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ word: newWord.word.trim(), meaning: newWord.meaning.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok && !data.error) {
+        setNewWord((prev) => ({
+          ...prev,
+          ipa: data.ipa || prev.ipa,
+          pos: data.pos || prev.pos,
+          meaning: data.meaning || prev.meaning,
+          example: data.example || prev.example,
+          exampleZh: data.exampleZh || prev.exampleZh,
+        }));
+      }
+    } finally {
+      setAiLoading(false);
+    }
+  };
 
   const filteredWords = useMemo(() => {
     const base =
@@ -214,13 +240,25 @@ export default function VocabTab() {
                 </option>
               ))}
             </select>
-            <input
-              required
-              placeholder="法文單字 *（例：rendez-vous）"
-              value={newWord.word}
-              onChange={(e) => setNewWord({ ...newWord, word: e.target.value })}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-            />
+            <div className="flex gap-2">
+              <input
+                required
+                placeholder="法文單字 *（例：rendez-vous）"
+                value={newWord.word}
+                onChange={(e) => setNewWord({ ...newWord, word: e.target.value })}
+                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
+              />
+              <button
+                type="button"
+                disabled={!newWord.word.trim() || aiLoading}
+                onClick={handleAiFill}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-500 disabled:opacity-40"
+                title="使用 Gemini AI 自動補全音標、詞性、解釋與例句"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{aiLoading ? '生成中...' : 'AI 補全'}</span>
+              </button>
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <input
                 placeholder="IPA 音標"
