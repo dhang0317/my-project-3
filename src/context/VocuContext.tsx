@@ -3,15 +3,18 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { Deck, QuizHistoryItem, QuizMode, UserProfile, VocabWord } from '@/types/vocu';
 import { INITIAL_DECKS } from '@/lib/seedData';
+import { loadFromFirestore, saveToFirestore } from '@/lib/firestoreSync';
 
 const DECKS_KEY = 'vocu_fr_decks_v2';
 const HISTORY_KEY = 'vocu_fr_history_v2';
 const PROFILE_KEY = 'vocu_fr_profile_v2';
+const SYNC_ID_KEY = 'vocu_fr_sync_id_v1';
 
 interface VocuContextValue {
   decks: Deck[];
   history: QuizHistoryItem[];
   profile: UserProfile;
+  syncId: string;
   allWords: (VocabWord & { deckId: string; deckName: string })[];
   speakFrench: (text: string) => void;
   addDeck: (name: string, description: string) => void;
@@ -21,6 +24,8 @@ interface VocuContextValue {
   recordQuizResult: (word: VocabWord, mode: QuizMode, isCorrect: boolean) => void;
   updateProfile: (profile: UserProfile) => void;
   clearHistory: () => void;
+  syncToCloud: (customSyncId?: string) => Promise<boolean>;
+  loadFromCloud: (customSyncId?: string) => Promise<boolean>;
 }
 
 const VocuContext = createContext<VocuContextValue | null>(null);
@@ -29,6 +34,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   const [decks, setDecks] = useState<Deck[]>(INITIAL_DECKS);
   const [history, setHistory] = useState<QuizHistoryItem[]>([]);
   const [profile, setProfile] = useState<UserProfile>({ name: '法文學習者', dailyGoal: 20 });
+  const [syncId, setSyncId] = useState<string>('default-fr-user');
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
@@ -39,6 +45,8 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       if (savedHistory) setHistory(JSON.parse(savedHistory));
       const savedProfile = localStorage.getItem(PROFILE_KEY);
       if (savedProfile) setProfile(JSON.parse(savedProfile));
+      const savedSyncId = localStorage.getItem(SYNC_ID_KEY);
+      if (savedSyncId) setSyncId(savedSyncId);
     } catch {
       // ignore
     }
@@ -170,12 +178,47 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   const updateProfile = (next: UserProfile) => setProfile(next);
   const clearHistory = () => setHistory([]);
 
+  const syncToCloud = async (customSyncId?: string) => {
+    const id = (customSyncId ?? syncId).trim();
+    if (!id) return false;
+    setSyncId(id);
+    try {
+      localStorage.setItem(SYNC_ID_KEY, id);
+    } catch {
+      // ignore
+    }
+    return saveToFirestore(id, {
+      decks,
+      history,
+      profile,
+      updatedAt: Date.now(),
+    });
+  };
+
+  const loadFromCloud = async (customSyncId?: string) => {
+    const id = (customSyncId ?? syncId).trim();
+    if (!id) return false;
+    setSyncId(id);
+    try {
+      localStorage.setItem(SYNC_ID_KEY, id);
+    } catch {
+      // ignore
+    }
+    const data = await loadFromFirestore(id);
+    if (!data) return false;
+    if (data.decks) setDecks(data.decks);
+    if (data.history) setHistory(data.history);
+    if (data.profile) setProfile(data.profile);
+    return true;
+  };
+
   return (
     <VocuContext.Provider
       value={{
         decks,
         history,
         profile,
+        syncId,
         allWords,
         speakFrench,
         addDeck,
@@ -185,6 +228,8 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         recordQuizResult,
         updateProfile,
         clearHistory,
+        syncToCloud,
+        loadFromCloud,
       }}
     >
       {children}
