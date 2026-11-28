@@ -34,49 +34,53 @@ export default function GeminiModal({ onClose }: GeminiModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 grid place-items-center bg-black/80 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 grid place-items-center bg-black/80 p-3 sm:p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md space-y-5 rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl"
+        className="flex h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
       >
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-white" />
-            <h2 className="text-base font-semibold text-white">開啟 Gemini 視窗</h2>
+            <h2 className="text-sm font-semibold text-white">Gemini 網頁版</h2>
           </div>
-          <button
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-white"
-            aria-label="關閉"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={copyVocabPrompt}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-zinc-600"
+            >
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copied ? '已複製單字' : '複製單字庫'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={openGeminiWindow}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-zinc-600"
+              title="若無法內嵌顯示，可點此開啟獨立視窗"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">獨立視窗</span>
+            </button>
+            <button
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-white"
+              aria-label="關閉"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        <p className="text-xs leading-relaxed text-zinc-400">
-          不需任何 API Key，直接以獨立視窗開啟 Google Gemini 網頁版，搭配你的法文單字庫一起練習。
-        </p>
-
-        <div className="space-y-2.5">
-          <button
-            type="button"
-            onClick={openGeminiWindow}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-white px-4 py-2.5 text-sm font-medium text-black transition hover:bg-zinc-200"
-          >
-            <ExternalLink className="h-4 w-4" />
-            <span>開啟 Gemini 獨立視窗</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={copyVocabPrompt}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600"
-          >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copied ? '已複製單字庫提問詞！' : '複製我的法文單字庫（貼給 Gemini 用）'}</span>
-          </button>
+        <div className="relative flex-1 bg-black">
+          <iframe
+            src="https://gemini.google.com/app"
+            title="Google Gemini"
+            className="h-full w-full border-0"
+            allow="clipboard-read; clipboard-write; microphone"
+          />
         </div>
       </div>
     </div>
