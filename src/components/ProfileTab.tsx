@@ -8,13 +8,18 @@ export default function ProfileTab() {
   const { profile, syncId, updateProfile, syncToCloud, loadFromCloud } = useVocu();
   const [name, setName] = useState(profile.name);
   const [dailyGoal, setDailyGoal] = useState(profile.dailyGoal);
+  const [autoSpeak, setAutoSpeak] = useState(profile.autoSpeak ?? false);
   const [cloudId, setCloudId] = useState(syncId);
   const [saved, setSaved] = useState(false);
   const [cloudStatus, setCloudStatus] = useState('');
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    updateProfile({ name: name.trim() || '法文學習者', dailyGoal: Number(dailyGoal) || 20 });
+    updateProfile({
+      name: name.trim() || '法文學習者',
+      dailyGoal: Number(dailyGoal) || 20,
+      autoSpeak,
+    });
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
@@ -58,6 +63,15 @@ export default function ProfileTab() {
             className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
           />
         </div>
+        <label className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2.5">
+          <span className="text-xs text-zinc-300">測驗作答後自動法語發音</span>
+          <input
+            type="checkbox"
+            checked={autoSpeak}
+            onChange={(e) => setAutoSpeak(e.target.checked)}
+            className="h-4 w-4 accent-white"
+          />
+        </label>
         <div className="flex items-center justify-between pt-2">
           <span className="text-xs text-emerald-400">{saved ? '已儲存設定' : ''}</span>
           <button

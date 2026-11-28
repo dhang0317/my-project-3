@@ -39,4 +39,5 @@ export interface QuizQuestion {
 export interface UserProfile {
   name: string;
   dailyGoal: number;
+  autoSpeak?: boolean;
 }

@@ -14,7 +14,7 @@ interface QuizModalProps {
 }
 
 export default function QuizModal({ initialMode, onClose }: QuizModalProps) {
-  const { allWords, speakFrench, recordQuizResult } = useVocu();
+  const { allWords, profile, updateProfile, speakFrench, recordQuizResult } = useVocu();
   const [mode, setMode] = useState<QuizMode>(initialMode);
   const [question, setQuestion] = useState<QuizQuestion | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -54,7 +54,9 @@ export default function QuizModal({ initialMode, onClose }: QuizModalProps) {
       correctAnswer:
         question.mode === 'fr-to-zh' ? question.target.meaning : question.target.word,
     });
-    speakFrench(question.target.word);
+    if (profile.autoSpeak) {
+      speakFrench(question.target.word);
+    }
   };
 
   const handleTypedSubmit = (e: React.FormEvent) => {
@@ -68,7 +70,9 @@ export default function QuizModal({ initialMode, onClose }: QuizModalProps) {
       isCorrect,
       correctAnswer: question.target.word,
     });
-    speakFrench(question.target.word);
+    if (profile.autoSpeak) {
+      speakFrench(question.target.word);
+    }
   };
 
   return (
@@ -91,6 +95,17 @@ export default function QuizModal({ initialMode, onClose }: QuizModalProps) {
               <option value="cloze">單句克漏字</option>
             </select>
             <span className="text-xs text-zinc-400">連續答對：{streak}</span>
+            <button
+              type="button"
+              onClick={() => updateProfile({ ...profile, autoSpeak: !profile.autoSpeak })}
+              className={`rounded-lg border px-2 py-1 text-[11px] transition ${
+                profile.autoSpeak
+                  ? 'border-zinc-600 bg-zinc-800 text-white'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-500'
+              }`}
+            >
+              {profile.autoSpeak ? '自動發音：開' : '自動發音：關'}
+            </button>
           </div>
           <button
             onClick={onClose}
