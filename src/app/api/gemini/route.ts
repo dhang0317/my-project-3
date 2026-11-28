@@ -1,16 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 export async function POST(req: NextRequest) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return NextResponse.json(
-      { error: '尚未設定 GEMINI_API_KEY 環境變數' },
-      { status: 500 }
-    );
-  }
-
   try {
-    const { word, meaning } = await req.json();
+    const { word, meaning, apiKey: clientKey } = await req.json();
+    const apiKey = clientKey || process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return NextResponse.json(
+        { error: '尚未設定 Gemini API Key，請於環境變數或設定視窗中輸入' },
+        { status: 400 }
+      );
+    }
     if (!word) {
       return NextResponse.json({ error: '請提供法文單字' }, { status: 400 });
     }

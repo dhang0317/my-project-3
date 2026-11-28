@@ -1,12 +1,13 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Home, BookOpen, History, User } from 'lucide-react';
+import { Home, BookOpen, History, User, Sparkles } from 'lucide-react';
 import HomeTab from '@/components/HomeTab';
 import VocabTab from '@/components/VocabTab';
 import HistoryTab from '@/components/HistoryTab';
 import ProfileTab from '@/components/ProfileTab';
 import QuizModal from '@/components/QuizModal';
+import GeminiModal from '@/components/GeminiModal';
 import { QuizMode } from '@/types/vocu';
 
 type TabId = 'home' | 'vocab' | 'history' | 'profile';
@@ -14,6 +15,7 @@ type TabId = 'home' | 'vocab' | 'history' | 'profile';
 export default function VocuApp() {
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [quizMode, setQuizMode] = useState<QuizMode | null>(null);
+  const [showGemini, setShowGemini] = useState(false);
 
   const tabs: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'home', label: '首頁', icon: <Home className="h-4 w-4" /> },
@@ -33,22 +35,31 @@ export default function VocuApp() {
             <span className="text-sm font-semibold tracking-tight text-white">Vocu Français</span>
           </div>
 
-          <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 p-1">
-            {tabs.map((t) => (
-              <button
-                key={t.id}
-                onClick={() => setActiveTab(t.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  activeTab === t.id
-                    ? 'bg-zinc-800 text-white'
-                    : 'text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {t.icon}
-                <span className="hidden sm:inline">{t.label}</span>
-              </button>
-            ))}
-          </nav>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowGemini(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-white"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Gemini</span>
+            </button>
+            <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 p-1">
+              {tabs.map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => setActiveTab(t.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    activeTab === t.id
+                      ? 'bg-zinc-800 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {t.icon}
+                  <span className="hidden sm:inline">{t.label}</span>
+                </button>
+              ))}
+            </nav>
+          </div>
         </div>
       </header>
 
@@ -60,6 +71,7 @@ export default function VocuApp() {
       </main>
 
       {quizMode && <QuizModal initialMode={quizMode} onClose={() => setQuizMode(null)} />}
+      {showGemini && <GeminiModal onClose={() => setShowGemini(false)} />}
     </div>
   );
 }

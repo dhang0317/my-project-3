@@ -31,10 +31,15 @@ export default function VocabTab() {
     if (!newWord.word.trim() || aiLoading) return;
     setAiLoading(true);
     try {
+      const savedKey = localStorage.getItem('vocu_fr_gemini_key') || '';
       const res = await fetch('/api/gemini', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ word: newWord.word.trim(), meaning: newWord.meaning.trim() }),
+        body: JSON.stringify({
+          word: newWord.word.trim(),
+          meaning: newWord.meaning.trim(),
+          apiKey: savedKey,
+        }),
       });
       const data = await res.json();
       if (res.ok && !data.error) {
