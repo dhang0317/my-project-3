@@ -1,0 +1,199 @@
+'use client';
+
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { Deck, QuizHistoryItem, QuizMode, UserProfile, VocabWord } from '@/types/vocu';
+import { INITIAL_DECKS } from '@/lib/seedData';
+
+const DECKS_KEY = 'vocu_fr_decks_v2';
+const HISTORY_KEY = 'vocu_fr_history_v2';
+const PROFILE_KEY = 'vocu_fr_profile_v2';
+
+interface VocuContextValue {
+  decks: Deck[];
+  history: QuizHistoryItem[];
+  profile: UserProfile;
+  allWords: (VocabWord & { deckId: string; deckName: string })[];
+  speakFrench: (text: string) => void;
+  addDeck: (name: string, description: string) => void;
+  addWord: (deckId: string, word: Omit<VocabWord, 'id' | 'correct' | 'wrong' | 'lastReviewed'>) => void;
+  importWords: (deckId: string, words: Omit<VocabWord, 'id' | 'correct' | 'wrong' | 'lastReviewed'>[]) => void;
+  deleteWord: (deckId: string, wordId: string) => void;
+  recordQuizResult: (word: VocabWord, mode: QuizMode, isCorrect: boolean) => void;
+  updateProfile: (profile: UserProfile) => void;
+  clearHistory: () => void;
+}
+
+const VocuContext = createContext<VocuContextValue | null>(null);
+
+export function VocuProvider({ children }: { children: React.ReactNode }) {
+  const [decks, setDecks] = useState<Deck[]>(INITIAL_DECKS);
+  const [history, setHistory] = useState<QuizHistoryItem[]>([]);
+  const [profile, setProfile] = useState<UserProfile>({ name: '法文學習者', dailyGoal: 20 });
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    try {
+      const savedDecks = localStorage.getItem(DECKS_KEY);
+      if (savedDecks) setDecks(JSON.parse(savedDecks));
+      const savedHistory = localStorage.getItem(HISTORY_KEY);
+      if (savedHistory) setHistory(JSON.parse(savedHistory));
+      const savedProfile = localStorage.getItem(PROFILE_KEY);
+      if (savedProfile) setProfile(JSON.parse(savedProfile));
+    } catch {
+      // ignore
+    }
+    setHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem(DECKS_KEY, JSON.stringify(decks));
+    } catch {
+      // ignore
+    }
+  }, [decks, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    } catch {
+      // ignore
+    }
+  }, [history, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+    } catch {
+      // ignore
+    }
+  }, [profile, hydrated]);
+
+  const allWords = useMemo(
+    () => decks.flatMap((d) => d.words.map((w) => ({ ...w, deckId: d.id, deckName: d.name }))),
+    [decks]
+  );
+
+  const speakFrench = (text: string) => {
+    if (typeof window === 'undefined' || !window.speechSynthesis || !text) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'fr-FR';
+    utter.rate = 0.92;
+    window.speechSynthesis.speak(utter);
+  };
+
+  const addDeck = (name: string, description: string) => {
+    const newDeck: Deck = {
+      id: `deck-${Date.now()}`,
+      name: name.trim(),
+      description: description.trim() || '自訂法文單字集',
+      words: [],
+    };
+    setDecks((prev) => [...prev, newDeck]);
+  };
+
+  const addWord = (
+    deckId: string,
+    word: Omit<VocabWord, 'id' | 'correct' | 'wrong' | 'lastReviewed'>
+  ) => {
+    const item: VocabWord = {
+      ...word,
+      id: `w-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      correct: 0,
+      wrong: 0,
+      lastReviewed: null,
+    };
+    setDecks((prev) =>
+      prev.map((d) => (d.id === deckId ? { ...d, words: [item, ...d.words] } : d))
+    );
+  };
+
+  const importWords = (
+    deckId: string,
+    words: Omit<VocabWord, 'id' | 'correct' | 'wrong' | 'lastReviewed'>[]
+  ) => {
+    const items: VocabWord[] = words.map((w, idx) => ({
+      ...w,
+      id: `w-${Date.now()}-${idx}`,
+      correct: 0,
+      wrong: 0,
+      lastReviewed: null,
+    }));
+    setDecks((prev) =>
+      prev.map((d) => (d.id === deckId ? { ...d, words: [...items, ...d.words] } : d))
+    );
+  };
+
+  const deleteWord = (deckId: string, wordId: string) => {
+    setDecks((prev) =>
+      prev.map((d) =>
+        d.id === deckId ? { ...d, words: d.words.filter((w) => w.id !== wordId) } : d
+      )
+    );
+  };
+
+  const recordQuizResult = (word: VocabWord, mode: QuizMode, isCorrect: boolean) => {
+    const now = Date.now();
+    setDecks((prev) =>
+      prev.map((d) => ({
+        ...d,
+        words: d.words.map((w) =>
+          w.id === word.id
+            ? {
+                ...w,
+                correct: isCorrect ? w.correct + 1 : w.correct,
+                wrong: isCorrect ? w.wrong : w.wrong + 1,
+                lastReviewed: now,
+              }
+            : w
+        ),
+      }))
+    );
+    setHistory((prev) => [
+      {
+        id: `h-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        wordId: word.id,
+        word: word.word,
+        meaning: word.meaning,
+        mode,
+        isCorrect,
+        timestamp: now,
+      },
+      ...prev.slice(0, 199),
+    ]);
+  };
+
+  const updateProfile = (next: UserProfile) => setProfile(next);
+  const clearHistory = () => setHistory([]);
+
+  return (
+    <VocuContext.Provider
+      value={{
+        decks,
+        history,
+        profile,
+        allWords,
+        speakFrench,
+        addDeck,
+        addWord,
+        importWords,
+        deleteWord,
+        recordQuizResult,
+        updateProfile,
+        clearHistory,
+      }}
+    >
+      {children}
+    </VocuContext.Provider>
+  );
+}
+
+export function useVocu() {
+  const ctx = useContext(VocuContext);
+  if (!ctx) throw new Error('useVocu must be used inside VocuProvider');
+  return ctx;
+}

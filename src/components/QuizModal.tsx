@@ -1,0 +1,306 @@
+'use client';
+
+import React, { useEffect, useRef, useState } from 'react';
+import { X, Volume2, Check, ArrowRight, RotateCcw } from 'lucide-react';
+import { useVocu } from '@/context/VocuContext';
+import { QuizMode, QuizQuestion } from '@/types/vocu';
+import { generateDynamicQuestion } from '@/lib/quizEngine';
+import { getHintPattern, makeClozeSentence } from '@/lib/masking';
+import { FRENCH_ACCENTS } from '@/lib/seedData';
+
+interface QuizModalProps {
+  initialMode: QuizMode;
+  onClose: () => void;
+}
+
+export default function QuizModal({ initialMode, onClose }: QuizModalProps) {
+  const { allWords, speakFrench, recordQuizResult } = useVocu();
+  const [mode, setMode] = useState<QuizMode>(initialMode);
+  const [question, setQuestion] = useState<QuizQuestion | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [typedAnswer, setTypedAnswer] = useState('');
+  const [feedback, setFeedback] = useState<{ isCorrect: boolean; correctAnswer: string } | null>(
+    null
+  );
+  const [recentIds, setRecentIds] = useState<string[]>([]);
+  const [streak, setStreak] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const nextQuestion = (nextMode?: QuizMode) => {
+    const activeMode = nextMode || mode;
+    const q = generateDynamicQuestion(allWords, activeMode, recentIds);
+    setQuestion(q);
+    setSelectedId(null);
+    setTypedAnswer('');
+    setFeedback(null);
+    if (q) {
+      setRecentIds((prev) => [...prev.slice(-12), q.target.id]);
+    }
+  };
+
+  useEffect(() => {
+    nextQuestion(initialMode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSelectOption = (optId: string) => {
+    if (!question || feedback) return;
+    setSelectedId(optId);
+    const isCorrect = optId === question.target.id;
+    recordQuizResult(question.target, question.mode, isCorrect);
+    setStreak((s) => (isCorrect ? s + 1 : 0));
+    setFeedback({
+      isCorrect,
+      correctAnswer:
+        question.mode === 'fr-to-zh' ? question.target.meaning : question.target.word,
+    });
+    speakFrench(question.target.word);
+  };
+
+  const handleTypedSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!question || feedback || !typedAnswer.trim()) return;
+    const isCorrect =
+      typedAnswer.trim().toLowerCase() === question.target.word.trim().toLowerCase();
+    recordQuizResult(question.target, question.mode, isCorrect);
+    setStreak((s) => (isCorrect ? s + 1 : 0));
+    setFeedback({
+      isCorrect,
+      correctAnswer: question.target.word,
+    });
+    speakFrench(question.target.word);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/85 p-4 backdrop-blur-sm">
+      <div className="w-full max-w-xl rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl">
+        <div className="mb-5 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <select
+              value={mode}
+              onChange={(e) => {
+                const m = e.target.value as QuizMode;
+                setMode(m);
+                nextQuestion(m);
+              }}
+              className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200"
+            >
+              <option value="zh-to-fr">看中選法</option>
+              <option value="fr-to-zh">看法選中</option>
+              <option value="hint-fill">首尾字母填空</option>
+              <option value="cloze">單句克漏字</option>
+            </select>
+            <span className="text-xs text-zinc-400">連續答對：{streak}</span>
+          </div>
+          <button
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-white"
+            aria-label="關閉測驗"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {question ? (
+          <div>
+            <div className="mb-4 flex items-center justify-between text-xs text-zinc-500">
+              <span>{question.target.deckName}</span>
+              <span>
+                對 {question.target.correct} · 錯 {question.target.wrong}
+              </span>
+            </div>
+
+            {question.mode === 'zh-to-fr' && (
+              <>
+                <h2 className="text-2xl font-semibold text-white">{question.target.meaning}</h2>
+                <p className="mt-1 mb-5 text-xs text-zinc-400">詞性：{question.target.pos}</p>
+                <div className="grid gap-2.5">
+                  {question.options.map((opt) => {
+                    let style = 'border-zinc-800 bg-zinc-900 text-zinc-100 hover:border-zinc-600';
+                    if (feedback) {
+                      if (opt.id === question.target.id) {
+                        style = 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
+                      } else if (opt.id === selectedId) {
+                        style = 'border-red-500/50 bg-red-500/15 text-red-300';
+                      }
+                    }
+                    return (
+                      <button
+                        key={opt.id}
+                        disabled={!!feedback}
+                        onClick={() => handleSelectOption(opt.id)}
+                        className={`flex items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
+                      >
+                        <span>{opt.word}</span>
+                        {opt.ipa && <span className="font-mono text-xs opacity-70">{opt.ipa}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            {question.mode === 'fr-to-zh' && (
+              <>
+                <div className="flex items-center gap-3">
+                  <h2 className="text-2xl font-semibold text-white">{question.target.word}</h2>
+                  <button
+                    onClick={() => speakFrench(question.target.word)}
+                    className="rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:text-white"
+                  >
+                    <Volume2 className="h-4 w-4" />
+                  </button>
+                </div>
+                <p className="mt-1 mb-5 font-mono text-xs text-zinc-400">
+                  {question.target.ipa} · {question.target.pos}
+                </p>
+                <div className="grid gap-2.5">
+                  {question.options.map((opt) => {
+                    let style = 'border-zinc-800 bg-zinc-900 text-zinc-100 hover:border-zinc-600';
+                    if (feedback) {
+                      if (opt.id === question.target.id) {
+                        style = 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
+                      } else if (opt.id === selectedId) {
+                        style = 'border-red-500/50 bg-red-500/15 text-red-300';
+                      }
+                    }
+                    return (
+                      <button
+                        key={opt.id}
+                        disabled={!!feedback}
+                        onClick={() => handleSelectOption(opt.id)}
+                        className={`rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
+                      >
+                        {opt.meaning}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            {question.mode === 'hint-fill' && (
+              <form onSubmit={handleTypedSubmit}>
+                <h2 className="text-2xl font-semibold text-white">{question.target.meaning}</h2>
+                <p className="mt-1 text-xs text-zinc-400">詞性：{question.target.pos}</p>
+                <div className="my-4 font-mono text-2xl tracking-widest text-white">
+                  {getHintPattern(question.target.word)}
+                </div>
+                <input
+                  ref={inputRef}
+                  type="text"
+                  autoFocus
+                  disabled={!!feedback}
+                  value={typedAnswer}
+                  onChange={(e) => setTypedAnswer(e.target.value)}
+                  placeholder="輸入完整法文單字..."
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2.5 text-sm text-white focus:border-zinc-600 focus:outline-none"
+                />
+                {!feedback && (
+                  <>
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {FRENCH_ACCENTS.map((ch) => (
+                        <button
+                          type="button"
+                          key={ch}
+                          onClick={() => {
+                            setTypedAnswer((p) => p + ch);
+                            inputRef.current?.focus();
+                          }}
+                          className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-xs text-zinc-300 hover:border-zinc-600 hover:text-white"
+                        >
+                          {ch}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="submit"
+                      className="mt-4 rounded-lg bg-white px-4 py-2 text-xs font-medium text-black hover:bg-zinc-200"
+                    >
+                      確認送出
+                    </button>
+                  </>
+                )}
+              </form>
+            )}
+
+            {question.mode === 'cloze' && (
+              <>
+                <h2 className="text-xl font-semibold leading-relaxed text-white">
+                  {makeClozeSentence(question.target.example, question.target.word)}
+                </h2>
+                <p className="mt-1 mb-5 text-xs text-zinc-400">
+                  {question.target.exampleZh || question.target.meaning}
+                </p>
+                <div className="grid gap-2.5">
+                  {question.options.map((opt) => {
+                    let style = 'border-zinc-800 bg-zinc-900 text-zinc-100 hover:border-zinc-600';
+                    if (feedback) {
+                      if (opt.id === question.target.id) {
+                        style = 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
+                      } else if (opt.id === selectedId) {
+                        style = 'border-red-500/50 bg-red-500/15 text-red-300';
+                      }
+                    }
+                    return (
+                      <button
+                        key={opt.id}
+                        disabled={!!feedback}
+                        onClick={() => handleSelectOption(opt.id)}
+                        className={`flex items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
+                      >
+                        <span>{opt.word}</span>
+                        <span className="text-xs text-zinc-500">{opt.pos}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            {feedback && (
+              <div
+                className={`mt-5 flex items-center justify-between gap-3 rounded-xl border p-4 ${
+                  feedback.isCorrect
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-red-500/40 bg-red-500/10 text-red-300'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  {feedback.isCorrect ? <Check className="h-4 w-4" /> : <X className="h-4 w-4" />}
+                  <div className="text-xs">
+                    <div className="font-semibold">
+                      {feedback.isCorrect ? '答對了！' : `正確答案：${feedback.correctAnswer}`}
+                    </div>
+                    {question.target.example && (
+                      <div className="mt-0.5 opacity-80">{question.target.example}</div>
+                    )}
+                  </div>
+                </div>
+                <button
+                  onClick={() => nextQuestion()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-3 py-1.5 text-xs font-medium text-black hover:bg-zinc-200"
+                >
+                  <span>下一題</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="mt-4 flex justify-center">
+              <button
+                onClick={() => nextQuestion()}
+                className="inline-flex items-center gap-1.5 text-xs text-zinc-500 hover:text-zinc-300"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>跳過此題</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="py-8 text-center text-sm text-zinc-400">目前沒有足夠的單字可出題。</p>
+        )}
+      </div>
+    </div>
+  );
+}
