@@ -142,10 +142,29 @@ async function getCloudState(syncId?: string) {
   return { id, cloud, decks };
 }
 
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version',
+  'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+};
+
+function jsonResponse(data: unknown, status = 200) {
+  return NextResponse.json(data, { status, headers: CORS_HEADERS });
+}
+
+export async function OPTIONS() {
+  return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
+}
+
+export async function DELETE() {
+  return new NextResponse(null, { status: 200, headers: CORS_HEADERS });
+}
+
 export async function GET() {
-  return NextResponse.json({
+  return jsonResponse({
     status: 'ok',
-    protocol: 'mcp-jsonrpc-2.0',
+    protocol: 'mcp-streamable-http',
     server: SERVER_INFO,
     endpoint: 'https://my-project-3-liart.vercel.app/api/mcp',
     tools: TOOLS.map((t) => t.name),
@@ -157,20 +176,33 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { id, method, params } = body;
 
+    // JSON-RPC Notification (no id, e.g. notifications/initialized) -> 202 Accepted
+    if (id === undefined && typeof method === 'string' && method.startsWith('notifications/')) {
+      return new NextResponse(null, { status: 202, headers: CORS_HEADERS });
+    }
+
     if (method === 'initialize') {
-      return NextResponse.json({
+      return jsonResponse({
         jsonrpc: '2.0',
         id: id ?? null,
         result: {
-          protocolVersion: '2024-11-05',
-          capabilities: { tools: {} },
+          protocolVersion: params?.protocolVersion || '2025-03-26',
+          capabilities: { tools: { listChanged: false } },
           serverInfo: SERVER_INFO,
         },
       });
     }
 
+    if (method === 'ping') {
+      return jsonResponse({
+        jsonrpc: '2.0',
+        id: id ?? null,
+        result: {},
+      });
+    }
+
     if (method === 'tools/list') {
-      return NextResponse.json({
+      return jsonResponse({
         jsonrpc: '2.0',
         id: id ?? null,
         result: { tools: TOOLS },
@@ -199,7 +231,7 @@ export async function POST(req: NextRequest) {
           description: d.description,
           wordCount: d.words.length,
         }));
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }] },
@@ -215,7 +247,7 @@ export async function POST(req: NextRequest) {
           words: [],
         };
         await saveDecks([...decks, newDeck]);
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: JSON.stringify(newDeck, null, 2) }] },
@@ -226,7 +258,7 @@ export async function POST(req: NextRequest) {
         const deckId = String(args.deckId || '');
         const nextDecks = decks.filter((d) => d.id !== deckId);
         await saveDecks(nextDecks);
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: `已刪除單字集 ${deckId}` }] },
@@ -239,7 +271,7 @@ export async function POST(req: NextRequest) {
         const words = targetDecks.flatMap((d) =>
           d.words.map((w) => ({ deckId: d.id, deckName: d.name, ...w }))
         );
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: JSON.stringify(words, null, 2) }] },
@@ -264,7 +296,7 @@ export async function POST(req: NextRequest) {
           d.id === deckId ? { ...d, words: [newWord, ...d.words] } : d
         );
         await saveDecks(nextDecks);
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: JSON.stringify(newWord, null, 2) }] },
@@ -290,7 +322,7 @@ export async function POST(req: NextRequest) {
           ),
         }));
         await saveDecks(nextDecks);
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: `已更新單字 ${wordId}` }] },
@@ -304,7 +336,7 @@ export async function POST(req: NextRequest) {
           words: d.words.filter((w) => w.id !== wordId),
         }));
         await saveDecks(nextDecks);
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: `已刪除單字 ${wordId}` }] },
@@ -318,7 +350,7 @@ export async function POST(req: NextRequest) {
           d.words.map((w) => ({ ...w, deckId: d.id, deckName: d.name }))
         );
         const question = generateDynamicQuestion(pool, mode, []);
-        return NextResponse.json({
+        return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
           result: { content: [{ type: 'text', text: JSON.stringify(question, null, 2) }] },
