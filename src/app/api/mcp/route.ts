@@ -138,7 +138,7 @@ const TOOLS = [
 async function getCloudState(syncId?: string) {
   const id = (syncId || DEFAULT_SYNC_ID).trim();
   const cloud = await loadFromFirestore(id);
-  const decks: Deck[] = cloud?.decks?.length ? cloud.decks : INITIAL_DECKS;
+  const decks: Deck[] = cloud && Array.isArray(cloud.decks) ? cloud.decks : INITIAL_DECKS;
   return { id, cloud, decks };
 }
 

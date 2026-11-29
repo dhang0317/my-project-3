@@ -3,7 +3,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { Deck, QuizHistoryItem, QuizMode, UserProfile, VocabWord } from '@/types/vocu';
 import { INITIAL_DECKS } from '@/lib/seedData';
-import { loadFromFirestore, saveToFirestore } from '@/lib/firestoreSync';
+import { loadFromFirestore, saveToFirestore, subscribeToFirestore } from '@/lib/firestoreSync';
 
 const DECKS_KEY = 'vocu_fr_decks_v2';
 const HISTORY_KEY = 'vocu_fr_history_v2';
@@ -52,6 +52,16 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     }
     setHydrated(true);
   }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const unsubscribe = subscribeToFirestore(syncId, (cloud) => {
+      if (Array.isArray(cloud.decks)) setDecks(cloud.decks);
+      if (Array.isArray(cloud.history)) setHistory(cloud.history);
+      if (cloud.profile) setProfile(cloud.profile);
+    });
+    return () => unsubscribe();
+  }, [hydrated, syncId]);
 
   useEffect(() => {
     if (!hydrated) return;

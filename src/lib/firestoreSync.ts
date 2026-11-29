@@ -1,4 +1,4 @@
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
 import { db } from './firebase';
 import { Deck, QuizHistoryItem, UserProfile } from '@/types/vocu';
 
@@ -34,4 +34,23 @@ export async function saveToFirestore(syncId: string, data: CloudVocuData): Prom
     console.warn('Firestore save failed:', err);
     return false;
   }
+}
+
+export function subscribeToFirestore(
+  syncId: string,
+  onData: (data: CloudVocuData) => void
+): () => void {
+  if (!syncId.trim()) return () => {};
+  const ref = doc(db, 'vocu_users', syncId.trim());
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        onData(snap.data() as CloudVocuData);
+      }
+    },
+    (err) => {
+      console.warn('Firestore snapshot error:', err);
+    }
+  );
 }
