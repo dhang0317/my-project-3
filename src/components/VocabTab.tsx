@@ -186,13 +186,6 @@ export default function VocabTab() {
                   >
                     <Volume2 className="h-4 w-4" />
                   </button>
-                  <button
-                    onClick={() => deleteWord(item.deckId, item.id)}
-                    className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-red-400"
-                    title="刪除單字"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
                 </div>
               </div>
               <p className="mt-2 text-sm text-zinc-200">{item.meaning}</p>
