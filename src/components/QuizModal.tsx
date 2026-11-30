@@ -10,10 +10,11 @@ import { FRENCH_ACCENTS } from '@/lib/seedData';
 
 interface QuizModalProps {
   initialMode: QuizMode;
+  deckId?: string;
   onClose: () => void;
 }
 
-export default function QuizModal({ initialMode, onClose }: QuizModalProps) {
+export default function QuizModal({ initialMode, deckId = 'all', onClose }: QuizModalProps) {
   const { allWords, profile, updateProfile, speakFrench, recordQuizResult } = useVocu();
   const [mode, setMode] = useState<QuizMode>(initialMode);
   const [question, setQuestion] = useState<QuizQuestion | null>(null);
@@ -26,9 +27,11 @@ export default function QuizModal({ initialMode, onClose }: QuizModalProps) {
   const [streak, setStreak] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const pool = deckId === 'all' ? allWords : allWords.filter((w) => w.deckId === deckId);
+
   const nextQuestion = (nextMode?: QuizMode) => {
     const activeMode = nextMode || mode;
-    const q = generateDynamicQuestion(allWords, activeMode, recentIds);
+    const q = generateDynamicQuestion(pool, activeMode, recentIds);
     setQuestion(q);
     setSelectedId(null);
     setTypedAnswer('');

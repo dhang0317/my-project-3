@@ -11,7 +11,7 @@ type TabId = 'home' | 'vocab';
 
 export default function VocuApp() {
   const [activeTab, setActiveTab] = useState<TabId>('home');
-  const [quizMode, setQuizMode] = useState<QuizMode | null>(null);
+  const [quizConfig, setQuizConfig] = useState<{ mode: QuizMode; deckId: string } | null>(null);
 
   const tabs: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'home', label: '首頁', icon: <Home className="h-4 w-4" /> },
@@ -49,11 +49,19 @@ export default function VocuApp() {
       </header>
 
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-7">
-        {activeTab === 'home' && <HomeTab onStartQuiz={(m) => setQuizMode(m)} />}
+        {activeTab === 'home' && (
+          <HomeTab onStartQuiz={(mode, deckId) => setQuizConfig({ mode, deckId })} />
+        )}
         {activeTab === 'vocab' && <VocabTab />}
       </main>
 
-      {quizMode && <QuizModal initialMode={quizMode} onClose={() => setQuizMode(null)} />}
+      {quizConfig && (
+        <QuizModal
+          initialMode={quizConfig.mode}
+          deckId={quizConfig.deckId}
+          onClose={() => setQuizConfig(null)}
+        />
+      )}
     </div>
   );
 }

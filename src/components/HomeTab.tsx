@@ -1,11 +1,12 @@
 'use client';
 
 import React, { useState } from 'react';
-import { ArrowRight, Sparkles, Link2, Copy, Check } from 'lucide-react';
+import { ArrowRight, Sparkles, Link2, Copy, Check, BookOpen } from 'lucide-react';
+import { useVocu } from '@/context/VocuContext';
 import { QuizMode } from '@/types/vocu';
 
 interface HomeTabProps {
-  onStartQuiz: (mode: QuizMode) => void;
+  onStartQuiz: (mode: QuizMode, deckId: string) => void;
 }
 
 const MCP_URL = 'https://my-project-3-liart.vercel.app/api/mcp';
@@ -18,6 +19,8 @@ const MODES: { id: QuizMode; title: string; desc: string }[] = [
 ];
 
 export default function HomeTab({ onStartQuiz }: HomeTabProps) {
+  const { decks, allWords } = useVocu();
+  const [selectedDeckId, setSelectedDeckId] = useState<string>('all');
   const [copiedMcp, setCopiedMcp] = useState(false);
 
   const handleCopyMcp = async () => {
@@ -34,6 +37,38 @@ export default function HomeTab({ onStartQuiz }: HomeTabProps) {
     <div className="space-y-8">
       <section>
         <div className="mb-3 flex items-center gap-2">
+          <BookOpen className="h-4 w-4 text-zinc-400" />
+          <h2 className="text-base font-semibold text-white">選擇單字庫</h2>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setSelectedDeckId('all')}
+            className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+              selectedDeckId === 'all'
+                ? 'border-white bg-white text-black'
+                : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
+            }`}
+          >
+            全部 ({allWords.length})
+          </button>
+          {decks.map((d) => (
+            <button
+              key={d.id}
+              onClick={() => setSelectedDeckId(d.id)}
+              className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+                selectedDeckId === d.id
+                  ? 'border-white bg-white text-black'
+                  : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
+              }`}
+            >
+              {d.name} ({d.words.length})
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section>
+        <div className="mb-3 flex items-center gap-2">
           <Sparkles className="h-4 w-4 text-zinc-400" />
           <h2 className="text-base font-semibold text-white">選擇測驗模式</h2>
         </div>
@@ -41,7 +76,7 @@ export default function HomeTab({ onStartQuiz }: HomeTabProps) {
           {MODES.map((m) => (
             <button
               key={m.id}
-              onClick={() => onStartQuiz(m.id)}
+              onClick={() => onStartQuiz(m.id, selectedDeckId)}
               className="group rounded-xl border border-zinc-800 bg-zinc-950 p-5 text-left transition hover:border-zinc-600 hover:bg-zinc-900"
             >
               <div className="flex items-center justify-between">
