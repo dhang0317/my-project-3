@@ -31,7 +31,7 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
 
   const nextQuestion = (nextMode?: QuizMode) => {
     const activeMode = nextMode || mode;
-    const q = generateDynamicQuestion(pool, activeMode, recentIds);
+    const q = generateDynamicQuestion(pool, activeMode, recentIds, allWords);
     setQuestion(q);
     setSelectedId(null);
     setTypedAnswer('');
