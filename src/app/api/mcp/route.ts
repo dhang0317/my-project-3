@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { INITIAL_DECKS } from '@/lib/seedData';
 import { loadFromFirestore, saveToFirestore } from '@/lib/firestoreSync';
 import { generateDynamicQuestion, normalizePosCategory } from '@/lib/quizEngine';
-import { getHintPattern, makeClozeSentence } from '@/lib/masking';
+import { getHintPattern, makeClozeWithMeta, stripFrenchArticle } from '@/lib/masking';
 import { Deck, QuizMode, VocabWord } from '@/types/vocu';
 
 const SERVER_INFO = {
@@ -895,21 +895,27 @@ export async function POST(req: NextRequest) {
               },
             });
           } else if (mode === 'cloze') {
+            const { clozeSentence, omitOptionArticle } = makeClozeWithMeta(
+              target.example,
+              target.word
+            );
+            const formatOpt = (w: string) => (omitOptionArticle ? stripFrenchArticle(w) : w);
             questions.push({
               mode,
               wordId: target.id,
               deckName: target.deckName,
-              clozeSentence: makeClozeSentence(target.example, target.word),
+              clozeSentence,
               sentenceTranslation: target.exampleZh || target.meaning,
               posHint: target.pos,
               options: options.map((o) => ({
                 wordId: o.id,
-                text: o.word,
+                text: formatOpt(o.word),
                 pos: o.pos,
               })),
               answer: {
                 wordId: target.id,
-                word: target.word,
+                word: formatOpt(target.word),
+                originalWord: target.word,
                 fullSentence: target.example,
               },
             });
@@ -928,7 +934,7 @@ export async function POST(req: NextRequest) {
                     mode,
                     count: questions.length,
                     warnings: warnings.length > 0 ? warnings : undefined,
-                    questions: count === 1 ? questions[0] : questions,
+                    questions,
                   },
                   null,
                   2

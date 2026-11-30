@@ -28,35 +28,64 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function stripFrenchArticle(word: string): string {
+export function stripFrenchArticle(word: string): string {
   return word
     .trim()
     .replace(/^(le\s+|la\s+|les\s+|un\s+|une\s+|des\s+|se\s+|l['’]|s['’])/i, '')
     .trim();
 }
 
-export function makeClozeSentence(example: string | undefined, word: string): string {
-  if (!example) return '_____';
+export function makeClozeWithMeta(
+  example: string | undefined,
+  word: string
+): { clozeSentence: string; omitOptionArticle: boolean } {
+  if (!example) return { clozeSentence: '_____', omitOptionArticle: false };
 
-  const candidates = [word.trim(), stripFrenchArticle(word)].filter(Boolean);
+  const fullWord = word.trim();
+  const bareWord = stripFrenchArticle(fullWord);
+  const hasArticleInWord = bareWord !== fullWord;
 
-  for (const candidate of candidates) {
-    const exactRegex = new RegExp(`(?<![\\p{L}])${escapeRegExp(candidate)}(?![\\p{L}])`, 'iu');
-    if (exactRegex.test(example)) {
-      return example.replace(exactRegex, '_____');
+  // 1. Try matching full word (including article if present)
+  if (fullWord) {
+    const exactFull = new RegExp(`(?<![\\p{L}])${escapeRegExp(fullWord)}(?![\\p{L}])`, 'iu');
+    if (exactFull.test(example)) {
+      return {
+        clozeSentence: example.replace(exactFull, '_____'),
+        omitOptionArticle: false,
+      };
     }
   }
 
-  // Fallback: match stem (first 75% of characters for conjugated verbs / plural nouns)
-  const core = stripFrenchArticle(word);
-  if (core.length >= 4) {
-    const stemLen = Math.max(3, Math.floor(core.length * 0.75));
-    const stem = core.slice(0, stemLen);
+  // 2. Try matching bare word (without article) -> sentence already has its own determiner/modifier
+  if (bareWord && bareWord !== fullWord) {
+    const exactBare = new RegExp(`(?<![\\p{L}])${escapeRegExp(bareWord)}(?![\\p{L}])`, 'iu');
+    if (exactBare.test(example)) {
+      return {
+        clozeSentence: example.replace(exactBare, '_____'),
+        omitOptionArticle: true,
+      };
+    }
+  }
+
+  // 3. Fallback: stem match
+  if (bareWord.length >= 4) {
+    const stemLen = Math.max(3, Math.floor(bareWord.length * 0.75));
+    const stem = bareWord.slice(0, stemLen);
     const stemRegex = new RegExp(`(?<![\\p{L}])${escapeRegExp(stem)}[\\p{L}]*`, 'iu');
     if (stemRegex.test(example)) {
-      return example.replace(stemRegex, '_____');
+      return {
+        clozeSentence: example.replace(stemRegex, '_____'),
+        omitOptionArticle: hasArticleInWord,
+      };
     }
   }
 
-  return `${example} ( _____ )`;
+  return {
+    clozeSentence: `${example} ( _____ )`,
+    omitOptionArticle: hasArticleInWord,
+  };
+}
+
+export function makeClozeSentence(example: string | undefined, word: string): string {
+  return makeClozeWithMeta(example, word).clozeSentence;
 }
