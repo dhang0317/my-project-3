@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
-import { Plus, Upload, Play, Trash2, Check, AlertCircle } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Plus, Upload, Play, Trash2, Check, AlertCircle, FileUp } from 'lucide-react';
 import { useVocu } from '@/context/VocuContext';
 
 interface QuestionBankTabProps {
@@ -31,6 +31,7 @@ export default function QuestionBankTab({ onStartCustomQuiz }: QuestionBankTabPr
   const [importStatus, setImportStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(
     null
   );
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -68,13 +69,13 @@ export default function QuestionBankTab({ onStartCustomQuiz }: QuestionBankTabPr
     setShowAddForm(false);
   };
 
-  const handleImportJson = () => {
+  const parseAndImportJson = (raw: string) => {
     setImportStatus(null);
     try {
-      const parsed = JSON.parse(importText.trim());
+      const parsed = JSON.parse(raw.trim());
       const arr = Array.isArray(parsed) ? parsed : parsed.questions ?? [];
       if (!Array.isArray(arr) || arr.length === 0) {
-        setImportStatus({ type: 'err', msg: '請貼上包含題目的 JSON 陣列。' });
+        setImportStatus({ type: 'err', msg: '請提供包含題目的 JSON 陣列。' });
         return;
       }
 
@@ -108,6 +109,21 @@ export default function QuestionBankTab({ onStartCustomQuiz }: QuestionBankTabPr
     } catch {
       setImportStatus({ type: 'err', msg: 'JSON 解析失敗，請檢查雙引號與逗號格式。' });
     }
+  };
+
+  const handleImportJson = () => parseAndImportJson(importText);
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      setImportText(text);
+      parseAndImportJson(text);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   return (
@@ -241,11 +257,25 @@ export default function QuestionBankTab({ onStartCustomQuiz }: QuestionBankTabPr
 
       {showImport && (
         <div className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-white">JSON 批次匯入題目</h2>
-            <span className="text-xs text-zinc-500">
-              格式：[&#123; &quot;question&quot;, &quot;options&quot;: [...], &quot;answer&quot;, &quot;category&quot;, &quot;explanation&quot; &#125;]
-            </span>
+            <div className="flex items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,.txt"
+                onChange={handleFileUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+              >
+                <FileUp className="h-3.5 w-3.5" />
+                選擇檔案 (.json)
+              </button>
+            </div>
           </div>
           <textarea
             value={importText}
