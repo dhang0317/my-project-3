@@ -58,8 +58,14 @@ export default function CustomQuizModal({ category, onClose }: CustomQuizModalPr
   );
 
   useEffect(() => {
-    pickNext([]);
-  }, [pickNext]);
+    setCurrent(null);
+  }, [category]);
+
+  useEffect(() => {
+    if (current === null && pool.length > 0) {
+      pickNext([]);
+    }
+  }, [current, pool.length, pickNext]);
 
   const handleSelect = (opt: string) => {
     if (selected !== null || !current) return;

@@ -318,20 +318,38 @@ export default function QuestionBankTab({ onStartCustomQuiz }: QuestionBankTabPr
       )}
 
       {categories.length > 1 && (
-        <div className="flex flex-wrap gap-1.5">
-          {categories.map((cat) => (
-            <button
-              key={cat}
-              onClick={() => setSelectedCategory(cat)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                selectedCategory === cat
-                  ? 'bg-zinc-800 text-white'
-                  : 'border border-zinc-900 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
-              }`}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <label className="text-xs text-zinc-400">分類篩選：</label>
+            <select
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value)}
+              className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 focus:border-zinc-600 focus:outline-none"
             >
-              {cat === 'all' ? '全部' : cat}
+              {categories.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat === 'all' ? `全部 (${customQuestions.length})` : cat}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {filteredQuestions.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const label = selectedCategory === 'all' ? '全部' : `「${selectedCategory}」`;
+                if (window.confirm(`確定要刪除${label}共 ${filteredQuestions.length} 題嗎？`)) {
+                  filteredQuestions.forEach((q) => deleteCustomQuestion(q.id));
+                  setSelectedCategory('all');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              刪除{selectedCategory === 'all' ? '全部' : '此分類'} ({filteredQuestions.length})
             </button>
-          ))}
+          )}
         </div>
       )}
 
