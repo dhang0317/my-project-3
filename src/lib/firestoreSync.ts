@@ -1,11 +1,12 @@
 import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
 import { db } from './firebase';
-import { Deck, QuizHistoryItem, UserProfile } from '@/types/vocu';
+import { CustomQuestion, Deck, QuizHistoryItem, UserProfile } from '@/types/vocu';
 
 export interface CloudVocuData {
   decks: Deck[];
   history: QuizHistoryItem[];
   profile: UserProfile;
+  customQuestions?: CustomQuestion[];
   updatedAt: number;
 }
 

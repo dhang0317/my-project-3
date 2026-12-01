@@ -1,19 +1,21 @@
 'use client';
 
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { Deck, QuizHistoryItem, QuizMode, UserProfile, VocabWord } from '@/types/vocu';
+import { CustomQuestion, Deck, QuizHistoryItem, QuizMode, UserProfile, VocabWord } from '@/types/vocu';
 import { INITIAL_DECKS } from '@/lib/seedData';
 import { loadFromFirestore, saveToFirestore, subscribeToFirestore } from '@/lib/firestoreSync';
 
 const DECKS_KEY = 'vocu_fr_decks_v2';
 const HISTORY_KEY = 'vocu_fr_history_v2';
 const PROFILE_KEY = 'vocu_fr_profile_v2';
+const QUESTIONS_KEY = 'vocu_fr_questions_v1';
 const SYNC_ID_KEY = 'vocu_fr_sync_id_v1';
 
 interface VocuContextValue {
   decks: Deck[];
   history: QuizHistoryItem[];
   profile: UserProfile;
+  customQuestions: CustomQuestion[];
   syncId: string;
   allWords: (VocabWord & { deckId: string; deckName: string })[];
   speakFrench: (text: string) => void;
@@ -22,6 +24,10 @@ interface VocuContextValue {
   importWords: (deckId: string, words: Omit<VocabWord, 'id' | 'correct' | 'wrong' | 'lastReviewed'>[]) => void;
   deleteWord: (deckId: string, wordId: string) => void;
   recordQuizResult: (word: VocabWord, mode: QuizMode, isCorrect: boolean) => void;
+  addCustomQuestion: (q: Omit<CustomQuestion, 'id' | 'correct' | 'wrong' | 'lastReviewed'>) => void;
+  importCustomQuestions: (qs: Omit<CustomQuestion, 'id' | 'correct' | 'wrong' | 'lastReviewed'>[]) => void;
+  deleteCustomQuestion: (id: string) => void;
+  recordCustomQuestionResult: (id: string, isCorrect: boolean) => void;
   updateProfile: (profile: UserProfile) => void;
   clearHistory: () => void;
   syncToCloud: (customSyncId?: string) => Promise<boolean>;
@@ -34,6 +40,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   const [decks, setDecks] = useState<Deck[]>(INITIAL_DECKS);
   const [history, setHistory] = useState<QuizHistoryItem[]>([]);
   const [profile, setProfile] = useState<UserProfile>({ name: '法文學習者', dailyGoal: 20 });
+  const [customQuestions, setCustomQuestions] = useState<CustomQuestion[]>([]);
   const [syncId, setSyncId] = useState<string>('default-fr-user');
   const [hydrated, setHydrated] = useState(false);
 
@@ -45,6 +52,8 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       if (savedHistory) setHistory(JSON.parse(savedHistory));
       const savedProfile = localStorage.getItem(PROFILE_KEY);
       if (savedProfile) setProfile(JSON.parse(savedProfile));
+      const savedQuestions = localStorage.getItem(QUESTIONS_KEY);
+      if (savedQuestions) setCustomQuestions(JSON.parse(savedQuestions));
       const savedSyncId = localStorage.getItem(SYNC_ID_KEY);
       if (savedSyncId) setSyncId(savedSyncId);
     } catch {
@@ -59,6 +68,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       if (Array.isArray(cloud.decks)) setDecks(cloud.decks);
       if (Array.isArray(cloud.history)) setHistory(cloud.history);
       if (cloud.profile) setProfile(cloud.profile);
+      if (Array.isArray(cloud.customQuestions)) setCustomQuestions(cloud.customQuestions);
     });
     return () => unsubscribe();
   }, [hydrated, syncId]);
@@ -89,6 +99,15 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       // ignore
     }
   }, [profile, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem(QUESTIONS_KEY, JSON.stringify(customQuestions));
+    } catch {
+      // ignore
+    }
+  }, [customQuestions, hydrated]);
 
   const allWords = useMemo(
     () => decks.flatMap((d) => d.words.map((w) => ({ ...w, deckId: d.id, deckName: d.name }))),
@@ -185,6 +204,52 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     ]);
   };
 
+  const addCustomQuestion = (
+    q: Omit<CustomQuestion, 'id' | 'correct' | 'wrong' | 'lastReviewed'>
+  ) => {
+    const item: CustomQuestion = {
+      ...q,
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      correct: 0,
+      wrong: 0,
+      lastReviewed: null,
+    };
+    setCustomQuestions((prev) => [item, ...prev]);
+  };
+
+  const importCustomQuestions = (
+    qs: Omit<CustomQuestion, 'id' | 'correct' | 'wrong' | 'lastReviewed'>[]
+  ) => {
+    const items: CustomQuestion[] = qs.map((q, idx) => ({
+      ...q,
+      id: `q-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+      correct: 0,
+      wrong: 0,
+      lastReviewed: null,
+    }));
+    setCustomQuestions((prev) => [...items, ...prev]);
+  };
+
+  const deleteCustomQuestion = (id: string) => {
+    setCustomQuestions((prev) => prev.filter((q) => q.id !== id));
+  };
+
+  const recordCustomQuestionResult = (id: string, isCorrect: boolean) => {
+    const now = Date.now();
+    setCustomQuestions((prev) =>
+      prev.map((q) =>
+        q.id === id
+          ? {
+              ...q,
+              correct: isCorrect ? q.correct + 1 : q.correct,
+              wrong: isCorrect ? q.wrong : q.wrong + 1,
+              lastReviewed: now,
+            }
+          : q
+      )
+    );
+  };
+
   const updateProfile = (next: UserProfile) => setProfile(next);
   const clearHistory = () => setHistory([]);
 
@@ -201,6 +266,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       decks,
       history,
       profile,
+      customQuestions,
       updatedAt: Date.now(),
     });
   };
@@ -219,6 +285,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     if (data.decks) setDecks(data.decks);
     if (data.history) setHistory(data.history);
     if (data.profile) setProfile(data.profile);
+    if (Array.isArray(data.customQuestions)) setCustomQuestions(data.customQuestions);
     return true;
   };
 
@@ -228,6 +295,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         decks,
         history,
         profile,
+        customQuestions,
         syncId,
         allWords,
         speakFrench,
@@ -236,6 +304,10 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         importWords,
         deleteWord,
         recordQuizResult,
+        addCustomQuestion,
+        importCustomQuestions,
+        deleteCustomQuestion,
+        recordCustomQuestionResult,
         updateProfile,
         clearHistory,
         syncToCloud,

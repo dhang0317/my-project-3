@@ -41,3 +41,15 @@ export interface UserProfile {
   dailyGoal: number;
   autoSpeak?: boolean;
 }
+
+export interface CustomQuestion {
+  id: string;
+  question: string;
+  options: string[];
+  answer: string;
+  explanation?: string;
+  category?: string;
+  correct: number;
+  wrong: number;
+  lastReviewed: number | null;
+}

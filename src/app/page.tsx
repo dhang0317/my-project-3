@@ -1,21 +1,25 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Home, BookOpen } from 'lucide-react';
+import { Home, BookOpen, ClipboardList } from 'lucide-react';
 import HomeTab from '@/components/HomeTab';
 import VocabTab from '@/components/VocabTab';
+import QuestionBankTab from '@/components/QuestionBankTab';
 import QuizModal from '@/components/QuizModal';
+import CustomQuizModal from '@/components/CustomQuizModal';
 import { QuizMode } from '@/types/vocu';
 
-type TabId = 'home' | 'vocab';
+type TabId = 'home' | 'vocab' | 'questions';
 
 export default function VocuApp() {
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [quizConfig, setQuizConfig] = useState<{ mode: QuizMode; deckId: string } | null>(null);
+  const [customQuizCategory, setCustomQuizCategory] = useState<string | null>(null);
 
   const tabs: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'home', label: '首頁', icon: <Home className="h-4 w-4" /> },
     { id: 'vocab', label: '單字庫', icon: <BookOpen className="h-4 w-4" /> },
+    { id: 'questions', label: '獨立題庫', icon: <ClipboardList className="h-4 w-4" /> },
   ];
 
   return (
@@ -53,6 +57,9 @@ export default function VocuApp() {
           <HomeTab onStartQuiz={(mode, deckId) => setQuizConfig({ mode, deckId })} />
         )}
         {activeTab === 'vocab' && <VocabTab />}
+        {activeTab === 'questions' && (
+          <QuestionBankTab onStartCustomQuiz={(cat) => setCustomQuizCategory(cat)} />
+        )}
       </main>
 
       {quizConfig && (
@@ -60,6 +67,13 @@ export default function VocuApp() {
           initialMode={quizConfig.mode}
           deckId={quizConfig.deckId}
           onClose={() => setQuizConfig(null)}
+        />
+      )}
+
+      {customQuizCategory !== null && (
+        <CustomQuizModal
+          category={customQuizCategory}
+          onClose={() => setCustomQuizCategory(null)}
         />
       )}
     </div>
