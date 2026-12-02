@@ -12,7 +12,9 @@ export default function VocabTab() {
   const [showAddWord, setShowAddWord] = useState(false);
   const [showAddDeck, setShowAddDeck] = useState(false);
   const [showImport, setShowImport] = useState(false);
+  const [importDeckId, setImportDeckId] = useState<string>(decks[0]?.id || 'fr-daily');
   const [importText, setImportText] = useState('');
+  const [importNotice, setImportNotice] = useState('');
 
   const [newWord, setNewWord] = useState({
     deckId: decks[0]?.id || 'fr-daily',
@@ -97,11 +99,28 @@ export default function VocabTab() {
   const handleImport = (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = parseVocabText(importText);
-    if (parsed.length === 0) return;
-    const targetDeck = selectedDeckId !== 'all' ? selectedDeckId : decks[0]?.id || 'fr-daily';
+    if (parsed.length === 0) {
+      setImportNotice('無法解析任何單字，請確認格式為 JSON 或「法文, 中文, 詞性」。');
+      return;
+    }
+    const targetDeck = importDeckId || decks[0]?.id || 'fr-daily';
     importWords(targetDeck, parsed);
     setImportText('');
+    setImportNotice('');
     setShowImport(false);
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImportText(reader.result);
+        setImportNotice('');
+      }
+    };
+    reader.readAsText(file, 'utf-8');
   };
 
   return (
@@ -110,7 +129,11 @@ export default function VocabTab() {
         <h1 className="text-lg font-semibold text-white">法文單字庫</h1>
         <div className="flex flex-wrap gap-2">
           <button
-            onClick={() => setShowImport(true)}
+            onClick={() => {
+              setImportDeckId(selectedDeckId !== 'all' ? selectedDeckId : decks[0]?.id || 'fr-daily');
+              setImportNotice('');
+              setShowImport(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600"
           >
             <Upload className="h-3.5 w-3.5" />
@@ -355,18 +378,43 @@ export default function VocabTab() {
             onSubmit={handleImport}
             className="w-full max-w-lg space-y-3 rounded-2xl border border-zinc-700 bg-zinc-950 p-6"
           >
-            <h2 className="text-base font-semibold text-white">批次匯入單字</h2>
-            <p className="text-xs text-zinc-400">
-              支援 JSON 陣列或每行「法文單字, 中文解釋, 詞性」格式。
-            </p>
-            <textarea
-              rows={6}
-              required
-              placeholder={'bonjour, 你好, interj.\ncroissant, 可頌麵包, n.m.'}
-              value={importText}
-              onChange={(e) => setImportText(e.target.value)}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 p-3 font-mono text-xs text-white"
-            />
+            <h2 className="text-base font-semibold text-white">匯入單字／題目到指定題庫</h2>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">選擇目標題庫</label>
+              <select
+                value={importDeckId}
+                onChange={(e) => setImportDeckId(e.target.value)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
+              >
+                {decks.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}（目前 {d.words.length} 字）
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">
+                上傳檔案（.json / .csv / .txt）或直接貼上內容
+              </label>
+              <input
+                type="file"
+                accept=".json,.csv,.txt"
+                onChange={handleFileUpload}
+                className="mb-2 block w-full text-xs text-zinc-400 file:mr-3 file:rounded-lg file:border file:border-zinc-700 file:bg-zinc-900 file:px-3 file:py-1.5 file:text-xs file:text-zinc-200 hover:file:border-zinc-500"
+              />
+              <textarea
+                rows={6}
+                required
+                placeholder={
+                  '支援 JSON 陣列或每行「法文單字, 中文解釋, 詞性, 音標, 例句, 例句中譯」\n例如：\nbonjour, 你好, interj.\ncroissant, 可頌麵包, n.m.'
+                }
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 p-3 font-mono text-xs text-white"
+              />
+            </div>
+            {importNotice && <p className="text-xs text-red-400">{importNotice}</p>}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -379,7 +427,7 @@ export default function VocabTab() {
                 type="submit"
                 className="rounded-lg bg-white px-4 py-1.5 text-xs font-medium text-black"
               >
-                匯入
+                匯入到該題庫
               </button>
             </div>
           </form>
