@@ -1,4 +1,24 @@
-export type QuizMode = 'zh-to-fr' | 'fr-to-zh' | 'hint-fill' | 'cloze';
+export type QuizMode = 'zh-to-fr' | 'fr-to-zh' | 'hint-fill' | 'cloze' | 'gender-agreement';
+
+export type QuizItemType = 'multiple_choice_cloze' | 'letter_hint_cloze' | 'word_bank_cloze';
+
+export interface QuizBucketItem {
+  id: string;
+  deckId: string;
+  wordId?: string;
+  targetWord: string;
+  targetWords?: string[];
+  type: QuizItemType;
+  question: string;
+  options?: string[];
+  answer: string;
+  answers?: string[];
+  explanation?: string;
+  translation?: string;
+  source?: string;
+  questionHash: string;
+  createdAt: number;
+}
 
 export interface VocabWord {
   id: string;
@@ -18,6 +38,7 @@ export interface Deck {
   name: string;
   description: string;
   words: VocabWord[];
+  belowDivider?: boolean;
 }
 
 export interface QuizHistoryItem {

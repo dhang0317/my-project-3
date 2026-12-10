@@ -1,28 +1,65 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { INITIAL_DECKS } from '@/lib/seedData';
 import { loadFromFirestore, saveToFirestore } from '@/lib/firestoreSync';
-import { generateDynamicQuestion, normalizePosCategory } from '@/lib/quizEngine';
-import { getHintPattern, makeClozeWithMeta, stripFrenchArticle } from '@/lib/masking';
-import { Deck, QuizMode, VocabWord } from '@/types/vocu';
+import {
+  generateDynamicQuestion,
+  normalizePosCategory,
+  selectSmartDistractors,
+  WordWithDeck,
+} from '@/lib/quizEngine';
+import {
+  getHintPattern,
+  makeClozeWithMeta,
+  normalizeFrenchAccentlessKey,
+  normalizeFrenchDedupKey,
+  stripFrenchArticle,
+} from '@/lib/masking';
+import {
+  computeQuestionHash,
+  loadAllQuizItems,
+  pushQuizItemsToBuckets,
+} from '@/lib/quizBuckets';
+import { Deck, QuizBucketItem, QuizItemType, QuizMode, VocabWord } from '@/types/vocu';
 
 const SERVER_INFO = {
   name: 'vocu-francais-mcp',
-  version: '2.0.0',
+  version: '3.0.0',
 };
 
 const DEFAULT_SYNC_ID = 'default-fr-user';
 
-function normalizeWordKey(word: string): string {
-  return word.trim().toLowerCase().replace(/\s+/g, ' ');
+function resolveDeck(decks: Deck[], deckIdOrName?: string): Deck | undefined {
+  const key = (deckIdOrName || '').trim();
+  if (!key) return undefined;
+  const byId = decks.find((d) => d.id === key);
+  if (byId) return byId;
+  const lower = key.toLowerCase();
+  return decks.find((d) => d.name.trim().toLowerCase() === lower);
+}
+
+function deckNotFoundMessage(decks: Deck[], input: string): string {
+  const available = decks.map((d) => `${d.name} (${d.id})`).join(', ');
+  return `找不到單字集 "${input}"（可用 ID 或名稱比對）。現有單字集：${available || '無'}`;
+}
+
+function hasLeadingArticle(word: string): boolean {
+  return stripFrenchArticle(word) !== word.trim();
 }
 
 const TOOLS = [
   {
     name: 'list_french_decks',
-    description: '列出所有法文單字集、單字數量與重複詞條數統計',
+    description:
+      '列出法文單字集與健康度統計（單字數、重複數、弱點字數、未複習數、題庫題數、零題庫單字數）；預設隱藏 belowDivider 分界線下單字集',
     inputSchema: {
       type: 'object',
-      properties: { syncId: { type: 'string', description: '選填：使用者同步 ID' } },
+      properties: {
+        syncId: { type: 'string', description: '選填：使用者同步 ID' },
+        includeBelowDivider: {
+          type: 'boolean',
+          description: '選填：是否包含已收納至分界線下（belowDivider: true）的舊單字集，預設 false',
+        },
+      },
     },
   },
   {
@@ -35,46 +72,53 @@ const TOOLS = [
         syncId: { type: 'string' },
         name: { type: 'string', description: '單字集名稱' },
         description: { type: 'string', description: '單字集簡介' },
+        belowDivider: { type: 'boolean', description: '選填：是否收納至分界線下' },
         dryRun: { type: 'boolean', description: '設為 true 時僅模擬驗證不實際寫入資料庫' },
       },
     },
   },
   {
     name: 'update_french_deck',
-    description: '修改現有法文單字集的名稱或簡介（支援 dryRun 測試）',
+    description: '修改現有法文單字集的名稱、簡介或分界線收納狀態（deckId 支援傳入 ID 或單字集名稱）',
     inputSchema: {
       type: 'object',
       required: ['deckId'],
       properties: {
         syncId: { type: 'string' },
-        deckId: { type: 'string', description: '要修改的單字集 ID' },
+        deckId: { type: 'string', description: '要修改的單字集 ID 或名稱（如 "B2"）' },
         name: { type: 'string', description: '新單字集名稱' },
         description: { type: 'string', description: '新單字集簡介' },
+        belowDivider: { type: 'boolean', description: '選填：設為 true 可收納至分界線下' },
         dryRun: { type: 'boolean', description: '設為 true 時僅模擬驗證不實際寫入資料庫' },
       },
     },
   },
   {
     name: 'delete_french_deck',
-    description: '刪除指定的法文單字集（支援 dryRun 測試）',
+    description: '刪除指定的法文單字集（deckId 支援傳入 ID 或單字集名稱，支援 dryRun 測試）',
     inputSchema: {
       type: 'object',
       required: ['deckId'],
       properties: {
         syncId: { type: 'string' },
-        deckId: { type: 'string', description: '要刪除的單字集 ID' },
+        deckId: { type: 'string', description: '要刪除的單字集 ID 或名稱（如 "A2"）' },
         dryRun: { type: 'boolean', description: '設為 true 時僅模擬驗證不實際寫入資料庫' },
       },
     },
   },
   {
     name: 'get_french_words',
-    description: '查詢法文單字，支援分頁（offset/limit）、關鍵字搜尋、詞性篩選與弱點排序',
+    description:
+      '查詢法文單字，支援 deckId（ID 或名稱）、分頁（offset/limit）、關鍵字搜尋、詞性篩選與弱點排序',
     inputSchema: {
       type: 'object',
       properties: {
         syncId: { type: 'string' },
-        deckId: { type: 'string', description: '選填：單字集 ID' },
+        deckId: { type: 'string', description: '選填：單字集 ID 或名稱（如 "B2"）' },
+        includeBelowDivider: {
+          type: 'boolean',
+          description: '選填：未指定 deckId 時是否包含分界線下單字集，預設 false',
+        },
         query: { type: 'string', description: '選填：搜尋法文單字、中文解釋或例句關鍵字' },
         pos: { type: 'string', description: '選填：詞性篩選（如 n.f.、n.m.、noun、verb、adj、adv）' },
         filter: {
@@ -99,13 +143,14 @@ const TOOLS = [
   },
   {
     name: 'add_french_word',
-    description: '新增單筆或多筆法文單字，內建重複詞條檢查（支援 batch words 陣列與 dryRun）',
+    description:
+      '新增單筆或多筆法文單字，內建法文去重檢查（自動忽略前導冠詞 le/la/l\'/les/un/une/des，並對去重音疑似重複回傳 warning）',
     inputSchema: {
       type: 'object',
       required: ['deckId'],
       properties: {
         syncId: { type: 'string' },
-        deckId: { type: 'string', description: '目標單字集 ID' },
+        deckId: { type: 'string', description: '目標單字集 ID 或名稱（如 "B2"）' },
         word: { type: 'string', description: '單筆新增：法文單字' },
         meaning: { type: 'string', description: '單筆新增：中文解釋' },
         pos: { type: 'string', description: '單筆新增：詞性' },
@@ -190,12 +235,16 @@ const TOOLS = [
   },
   {
     name: 'deduplicate_french_words',
-    description: '檢查並清除單字集內的重複法文詞條（合併對/錯統計並補齊缺漏欄位，支援 dryRun 預覽）',
+    description:
+      '檢查並清除單字集內的重複法文詞條（自動剝離前導冠詞比對，合併對/錯統計並補齊缺漏欄位，同時回報去重音疑似重複提示）',
     inputSchema: {
       type: 'object',
       properties: {
         syncId: { type: 'string' },
-        deckId: { type: 'string', description: '選填：限定特定單字集 ID；省略則檢查全部單字集' },
+        deckId: {
+          type: 'string',
+          description: '選填：限定特定單字集 ID 或名稱；省略則檢查全部單字集',
+        },
         dryRun: { type: 'boolean', description: '設為 true 時僅列出重複詞條而不實際刪除' },
       },
     },
@@ -203,16 +252,30 @@ const TOOLS = [
   {
     name: 'generate_french_quiz',
     description:
-      '動態產生法文測驗題目（支援一次出多題 count、依模式格式化挖空/遮罩提示、同詞性干擾選項篩選）',
+      '動態產生法文測驗題目（支援 deckId 名稱解析、弱點優先出題、weak/unreviewed 篩選、缺例句與片語防呆、陰陽性強化模式 gender-agreement）',
     inputSchema: {
       type: 'object',
       properties: {
         syncId: { type: 'string' },
-        deckId: { type: 'string', description: '選填：限定單字集 ID' },
+        deckId: { type: 'string', description: '選填：限定單字集 ID 或名稱（如 "B2"）' },
         mode: {
           type: 'string',
-          enum: ['zh-to-fr', 'fr-to-zh', 'hint-fill', 'cloze'],
-          description: '測驗模式：zh-to-fr(看中選法)、fr-to-zh(看法選中)、hint-fill(首尾字母遮罩填空)、cloze(例句挖空克漏字)',
+          enum: ['zh-to-fr', 'fr-to-zh', 'hint-fill', 'cloze', 'gender-agreement'],
+          description:
+            '測驗模式：zh-to-fr(看中選法)、fr-to-zh(看法選中)、hint-fill(首尾字母遮罩填空)、cloze(例句挖空克漏字)、gender-agreement(名詞陰陽性配合強化模式)',
+        },
+        filter: {
+          type: 'string',
+          enum: ['all', 'weak', 'unreviewed', 'mastered'],
+          description: '選填：只從 weak(弱點字)、unreviewed(未複習)、mastered(已精熟) 抽題',
+        },
+        prioritizeWeakness: {
+          type: 'boolean',
+          description: '選填：是否依弱點加權抽題（預設 true；設為 false 則均勻隨機）',
+        },
+        mixGenderDistractors: {
+          type: 'boolean',
+          description: '選填：在 cloze 模式下是否刻意混入相反陰陽性名詞干擾項（預設 false）',
         },
         count: { type: 'number', description: '一次產生的題數（預設 1，最大 20）' },
         excludeWordIds: {
@@ -232,7 +295,10 @@ const TOOLS = [
         syncId: { type: 'string' },
         wordId: { type: 'string', description: '單筆作答：單字 ID' },
         isCorrect: { type: 'boolean', description: '單筆作答：是否答對' },
-        mode: { type: 'string', enum: ['zh-to-fr', 'fr-to-zh', 'hint-fill', 'cloze'] },
+        mode: {
+          type: 'string',
+          enum: ['zh-to-fr', 'fr-to-zh', 'hint-fill', 'cloze', 'gender-agreement'],
+        },
         results: {
           type: 'array',
           description: '批次作答紀錄：[{ wordId, isCorrect, mode }]',
@@ -247,6 +313,128 @@ const TOOLS = [
           },
         },
         dryRun: { type: 'boolean', description: '設為 true 時僅模擬計算不寫入資料庫' },
+      },
+    },
+  },
+  {
+    name: 'push_french_quiz_items',
+    description:
+      '將外部題庫（如 NotebookLM / Le Monde 社論克漏字）寫入 quiz_buckets（每 200 題分桶儲存，內建 questionHash 去重，省略 options 時自動依同單字集同詞性動態抽 3 個干擾項）',
+    inputSchema: {
+      type: 'object',
+      required: ['deckId', 'items'],
+      properties: {
+        syncId: { type: 'string' },
+        deckId: { type: 'string', description: '歸屬單字集 ID 或名稱（如 "B2"）' },
+        dryRun: { type: 'boolean', description: '設為 true 時僅模擬驗證與去重，不寫入資料庫' },
+        items: {
+          type: 'array',
+          description: '要匯入的題目陣列',
+          items: {
+            type: 'object',
+            required: ['type', 'question', 'answer'],
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['multiple_choice_cloze', 'letter_hint_cloze', 'word_bank_cloze'],
+                description:
+                  '題型：multiple_choice_cloze(選擇題克漏字)、letter_hint_cloze(首尾字母提示填空)、word_bank_cloze(10 格短文選填)',
+              },
+              targetWord: { type: 'string', description: '目標單字（用於關聯單字卡與自動抽干擾項）' },
+              targetWords: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'word_bank_cloze 專用：多個目標單字清單',
+              },
+              wordId: { type: 'string', description: '選填：對應單字 ID（省略時自動依 targetWord 比對）' },
+              question: {
+                type: 'string',
+                description: '題幹文字（請使用 {{BLANK}} 或 {{BLANK_1}} 標記挖空位置）',
+              },
+              options: {
+                type: 'array',
+                items: { type: 'string' },
+                description:
+                  '選填：multiple_choice_cloze 若省略，後端自動依同單字集同詞性動態抽選 3 個干擾項並隨機排序',
+              },
+              answer: { type: 'string', description: '正確答案（word_bank_cloze 可放摘要或第一格答案）' },
+              answers: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'word_bank_cloze 專用：依序對應各格的正確答案陣列',
+              },
+              explanation: { type: 'string', description: '選填：解析（請勿寫死 A/B/C/D 選項代號）' },
+              translation: { type: 'string', description: '選填：中文翻譯' },
+              source: { type: 'string', description: '選填：出處（如 "Le Monde 2026-04"）' },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'get_french_quiz_items',
+    description: '從 quiz_buckets 查詢已匯入的獨立題庫，支援依單字集、題型、目標單字、出處與隨機抽題',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        syncId: { type: 'string' },
+        deckId: { type: 'string', description: '選填：單字集 ID 或名稱（如 "B2"）' },
+        type: {
+          type: 'string',
+          enum: ['multiple_choice_cloze', 'letter_hint_cloze', 'word_bank_cloze'],
+        },
+        wordId: { type: 'string', description: '選填：依單字 ID 篩選' },
+        targetWord: { type: 'string', description: '選填：依目標單字篩選' },
+        source: { type: 'string', description: '選填：依出處關鍵字篩選' },
+        random: { type: 'boolean', description: '選填：設為 true 時隨機洗牌後回傳' },
+        offset: { type: 'number', description: '分頁起始位置（預設 0）' },
+        limit: { type: 'number', description: '單頁上限（預設 20，最大 100）' },
+      },
+    },
+  },
+  {
+    name: 'diff_french_decks',
+    description: '比對兩個法文單字集的差異（自動忽略前導冠詞），找出子集有但總表缺的單字',
+    inputSchema: {
+      type: 'object',
+      required: ['sourceDeckId', 'targetDeckId'],
+      properties: {
+        syncId: { type: 'string' },
+        sourceDeckId: { type: 'string', description: '來源單字集 ID 或名稱' },
+        targetDeckId: { type: 'string', description: '目標（總表）單字集 ID 或名稱' },
+      },
+    },
+  },
+  {
+    name: 'merge_french_decks',
+    description:
+      '將來源單字集合併至目標單字集（單次寫入、自動依前導冠詞正規化去重並合併複習統計，支援 dryRun 與 deleteSource）',
+    inputSchema: {
+      type: 'object',
+      required: ['sourceDeckId', 'targetDeckId'],
+      properties: {
+        syncId: { type: 'string' },
+        sourceDeckId: { type: 'string', description: '來源單字集 ID 或名稱' },
+        targetDeckId: { type: 'string', description: '目標單字集 ID 或名稱' },
+        deleteSource: {
+          type: 'boolean',
+          description: '選填：合併後是否刪除來源單字集（預設 false）',
+        },
+        dryRun: { type: 'boolean', description: '設為 true 時僅模擬合併結果不寫入資料庫' },
+      },
+    },
+  },
+  {
+    name: 'audit_french_quiz_quality',
+    description:
+      '稽核 quiz_buckets 題庫品質：檢查缺 {{BLANK}}、選擇題殘留首尾字母提示、解析寫死選項代號（A/B/C/D）、答案不在選項中、或歸屬單字集不存在',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        syncId: { type: 'string' },
+        deckId: { type: 'string', description: '選填：限定稽核特定單字集 ID 或名稱' },
+        limit: { type: 'number', description: '選填：最多回傳幾筆問題題目（預設 50，最大 200）' },
       },
     },
   },
@@ -339,28 +527,87 @@ export async function POST(req: NextRequest) {
         });
       };
 
-      // 1. list_french_decks
+      // 1. list_french_decks (with health stats + quizCount + belowDivider)
       if (toolName === 'list_french_decks') {
-        const summary = decks.map((d) => {
+        const includeBelowDivider = Boolean(args.includeBelowDivider);
+        const allQuizItems = await loadAllQuizItems(resolvedId);
+
+        const quizByDeck = new Map<string, QuizBucketItem[]>();
+        for (const item of allQuizItems) {
+          const list = quizByDeck.get(item.deckId) ?? [];
+          list.push(item);
+          quizByDeck.set(item.deckId, list);
+        }
+
+        const hiddenBelowDividerCount = decks.filter((d) => Boolean(d.belowDivider)).length;
+        const visibleDecks = includeBelowDivider
+          ? decks
+          : decks.filter((d) => !d.belowDivider);
+
+        const summary = visibleDecks.map((d) => {
           const seen = new Set<string>();
           let duplicateCount = 0;
+          let weakWordCount = 0;
+          let unreviewedWordCount = 0;
+
+          const deckQuizItems = quizByDeck.get(d.id) ?? [];
+          const coveredWordIds = new Set<string>();
+          const coveredWordKeys = new Set<string>();
+          for (const qi of deckQuizItems) {
+            if (qi.wordId) coveredWordIds.add(qi.wordId);
+            if (qi.targetWord) coveredWordKeys.add(normalizeFrenchDedupKey(qi.targetWord));
+            if (Array.isArray(qi.targetWords)) {
+              for (const tw of qi.targetWords) {
+                coveredWordKeys.add(normalizeFrenchDedupKey(tw));
+              }
+            }
+          }
+
+          let zeroQuizWordCount = 0;
           for (const w of d.words) {
-            const key = normalizeWordKey(w.word);
+            const key = normalizeFrenchDedupKey(w.word);
             if (seen.has(key)) duplicateCount++;
             else seen.add(key);
+
+            if (w.wrong > 0 && w.wrong >= w.correct) weakWordCount++;
+            if (w.correct === 0 && w.wrong === 0) unreviewedWordCount++;
+            if (!coveredWordIds.has(w.id) && !coveredWordKeys.has(key)) {
+              zeroQuizWordCount++;
+            }
           }
+
           return {
             id: d.id,
             name: d.name,
             description: d.description,
             wordCount: d.words.length,
             duplicateCount,
+            weakWordCount,
+            unreviewedWordCount,
+            quizCount: deckQuizItems.length,
+            zeroQuizWordCount,
+            belowDivider: Boolean(d.belowDivider),
           };
         });
+
         return jsonResponse({
           jsonrpc: '2.0',
           id: id ?? null,
-          result: { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }] },
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    decks: summary,
+                    hiddenBelowDividerCount: includeBelowDivider ? 0 : hiddenBelowDividerCount,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          },
         });
       }
 
@@ -379,6 +626,7 @@ export async function POST(req: NextRequest) {
           name,
           description: String(args.description || 'MCP 建立的法文單字集'),
           words: [],
+          ...(args.belowDivider !== undefined ? { belowDivider: Boolean(args.belowDivider) } : {}),
         };
         await saveDecks([...decks, newDeck]);
         return jsonResponse({
@@ -394,13 +642,13 @@ export async function POST(req: NextRequest) {
 
       // 3. update_french_deck
       if (toolName === 'update_french_deck') {
-        const deckId = String(args.deckId || '');
-        const existing = decks.find((d) => d.id === deckId);
+        const deckIdInput = String(args.deckId || '');
+        const existing = resolveDeck(decks, deckIdInput);
         if (!existing) {
           return jsonResponse({
             jsonrpc: '2.0',
             id: id ?? null,
-            error: { code: -32602, message: `找不到單字集 ID: ${deckId}` },
+            error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
           });
         }
         const updatedDeck: Deck = {
@@ -408,8 +656,10 @@ export async function POST(req: NextRequest) {
           name: args.name !== undefined ? String(args.name).trim() : existing.name,
           description:
             args.description !== undefined ? String(args.description).trim() : existing.description,
+          belowDivider:
+            args.belowDivider !== undefined ? Boolean(args.belowDivider) : existing.belowDivider,
         };
-        const nextDecks = decks.map((d) => (d.id === deckId ? updatedDeck : d));
+        const nextDecks = decks.map((d) => (d.id === existing.id ? updatedDeck : d));
         await saveDecks(nextDecks);
         return jsonResponse({
           jsonrpc: '2.0',
@@ -426,6 +676,7 @@ export async function POST(req: NextRequest) {
                       name: updatedDeck.name,
                       description: updatedDeck.description,
                       wordCount: updatedDeck.words.length,
+                      belowDivider: Boolean(updatedDeck.belowDivider),
                     },
                   },
                   null,
@@ -439,16 +690,16 @@ export async function POST(req: NextRequest) {
 
       // 4. delete_french_deck
       if (toolName === 'delete_french_deck') {
-        const deckId = String(args.deckId || '');
-        const existing = decks.find((d) => d.id === deckId);
+        const deckIdInput = String(args.deckId || '');
+        const existing = resolveDeck(decks, deckIdInput);
         if (!existing) {
           return jsonResponse({
             jsonrpc: '2.0',
             id: id ?? null,
-            error: { code: -32602, message: `找不到單字集 ID: ${deckId}` },
+            error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
           });
         }
-        const nextDecks = decks.filter((d) => d.id !== deckId);
+        const nextDecks = decks.filter((d) => d.id !== existing.id);
         await saveDecks(nextDecks);
         return jsonResponse({
           jsonrpc: '2.0',
@@ -458,7 +709,7 @@ export async function POST(req: NextRequest) {
               {
                 type: 'text',
                 text: JSON.stringify(
-                  { dryRun, deletedDeckId: deckId, deletedName: existing.name },
+                  { dryRun, deletedDeckId: existing.id, deletedName: existing.name },
                   null,
                   2
                 ),
@@ -468,9 +719,10 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      // 5. get_french_words (pagination + search + POS + weakness filter + sort)
+      // 5. get_french_words (resolveDeck + pagination + search + POS + weakness filter + sort)
       if (toolName === 'get_french_words') {
-        const deckId = typeof args.deckId === 'string' ? args.deckId.trim() : '';
+        const deckIdInput = typeof args.deckId === 'string' ? args.deckId.trim() : '';
+        const includeBelowDivider = Boolean(args.includeBelowDivider);
         const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
         const posFilter = typeof args.pos === 'string' ? args.pos.trim().toLowerCase() : '';
         const filter = typeof args.filter === 'string' ? args.filter : 'all';
@@ -479,7 +731,21 @@ export async function POST(req: NextRequest) {
         const limit = Math.min(200, Math.max(1, Number(args.limit ?? 50) || 50));
         const compact = args.fields === 'compact';
 
-        const targetDecks = deckId ? decks.filter((d) => d.id === deckId) : decks;
+        let targetDecks: Deck[];
+        if (deckIdInput) {
+          const resolved = resolveDeck(decks, deckIdInput);
+          if (!resolved) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: id ?? null,
+              error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
+            });
+          }
+          targetDecks = [resolved];
+        } else {
+          targetDecks = includeBelowDivider ? decks : decks.filter((d) => !d.belowDivider);
+        }
+
         let words = targetDecks.flatMap((d) =>
           d.words.map((w) => ({ deckId: d.id, deckName: d.name, ...w }))
         );
@@ -559,15 +825,15 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      // 6. add_french_word (single or batch + duplicate guard + dryRun)
+      // 6. add_french_word (resolveDeck + article-stripped dedup + accent warnings)
       if (toolName === 'add_french_word') {
-        const deckId = String(args.deckId || decks[0]?.id || '');
-        const targetDeck = decks.find((d) => d.id === deckId);
+        const deckIdInput = String(args.deckId || decks[0]?.id || '');
+        const targetDeck = resolveDeck(decks, deckIdInput);
         if (!targetDeck) {
           return jsonResponse({
             jsonrpc: '2.0',
             id: id ?? null,
-            error: { code: -32602, message: `找不到目標單字集 ID: ${deckId}` },
+            error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
           });
         }
 
@@ -586,20 +852,40 @@ export async function POST(req: NextRequest) {
           });
         }
 
-        const existingKeys = new Set(targetDeck.words.map((w) => normalizeWordKey(w.word)));
+        const existingKeys = new Set(targetDeck.words.map((w) => normalizeFrenchDedupKey(w.word)));
+        const accentlessMap = new Map<string, string>();
+        for (const w of targetDeck.words) {
+          const ak = normalizeFrenchAccentlessKey(w.word);
+          if (!accentlessMap.has(ak)) accentlessMap.set(ak, w.word);
+        }
+
         const added: VocabWord[] = [];
         const skippedDuplicates: string[] = [];
+        const accentWarnings: { incoming: string; existing: string; message: string }[] = [];
 
         rawBatch.forEach((item, idx) => {
           const wText = String(item.word || '').trim();
           const mText = String(item.meaning || '').trim();
           if (!wText || !mText) return;
-          const key = normalizeWordKey(wText);
+          const key = normalizeFrenchDedupKey(wText);
           if (!allowDuplicate && existingKeys.has(key)) {
             skippedDuplicates.push(wText);
             return;
           }
+
+          const accentlessKey = normalizeFrenchAccentlessKey(wText);
+          const accentCollision = accentlessMap.get(accentlessKey);
+          if (accentCollision && normalizeFrenchDedupKey(accentCollision) !== key) {
+            accentWarnings.push({
+              incoming: wText,
+              existing: accentCollision,
+              message: `忽略重音符號後與現有詞條 "${accentCollision}" 相同，請確認是否為拼寫差異或重複詞條`,
+            });
+          }
+
           existingKeys.add(key);
+          if (!accentlessMap.has(accentlessKey)) accentlessMap.set(accentlessKey, wText);
+
           added.push({
             id: `w-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
             word: wText,
@@ -616,7 +902,7 @@ export async function POST(req: NextRequest) {
 
         if (added.length > 0) {
           const nextDecks = decks.map((d) =>
-            d.id === deckId ? { ...d, words: [...added, ...d.words] } : d
+            d.id === targetDeck.id ? { ...d, words: [...added, ...d.words] } : d
           );
           await saveDecks(nextDecks);
         }
@@ -631,10 +917,12 @@ export async function POST(req: NextRequest) {
                 text: JSON.stringify(
                   {
                     dryRun,
-                    deckId,
+                    deckId: targetDeck.id,
+                    deckName: targetDeck.name,
                     addedCount: added.length,
                     skippedDuplicateCount: skippedDuplicates.length,
                     skippedDuplicates,
+                    accentWarnings: accentWarnings.length > 0 ? accentWarnings : undefined,
                     added,
                   },
                   null,
@@ -743,10 +1031,29 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      // 9. deduplicate_french_words
+      // 9. deduplicate_french_words (resolveDeck + article-stripped dedup + accent suspects)
       if (toolName === 'deduplicate_french_words') {
-        const targetDeckId = typeof args.deckId === 'string' ? args.deckId.trim() : '';
-        const report: { deckId: string; deckName: string; removedWords: string[]; removedCount: number }[] = [];
+        const deckIdInput = typeof args.deckId === 'string' ? args.deckId.trim() : '';
+        let targetDeckId = '';
+        if (deckIdInput) {
+          const resolved = resolveDeck(decks, deckIdInput);
+          if (!resolved) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: id ?? null,
+              error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
+            });
+          }
+          targetDeckId = resolved.id;
+        }
+
+        const report: {
+          deckId: string;
+          deckName: string;
+          removedWords: string[];
+          removedCount: number;
+        }[] = [];
+        const accentSuspects: { deckId: string; deckName: string; words: string[] }[] = [];
 
         const nextDecks = decks.map((d) => {
           if (targetDeckId && d.id !== targetDeckId) return d;
@@ -754,19 +1061,38 @@ export async function POST(req: NextRequest) {
           const removed: string[] = [];
 
           for (const w of d.words) {
-            const key = normalizeWordKey(w.word);
+            const key = normalizeFrenchDedupKey(w.word);
             const existing = byKey.get(key);
             if (!existing) {
               byKey.set(key, { ...w });
             } else {
               removed.push(w.word);
-              // Merge stats and fill missing fields
+              // Prefer keeping the version with leading article (e.g. "la cause" over "cause")
+              if (!hasLeadingArticle(existing.word) && hasLeadingArticle(w.word)) {
+                existing.word = w.word;
+              }
               existing.correct += w.correct;
               existing.wrong += w.wrong;
               existing.ipa = existing.ipa || w.ipa;
               existing.example = existing.example || w.example;
               existing.exampleZh = existing.exampleZh || w.exampleZh;
-              existing.lastReviewed = Math.max(existing.lastReviewed ?? 0, w.lastReviewed ?? 0) || null;
+              existing.lastReviewed =
+                Math.max(existing.lastReviewed ?? 0, w.lastReviewed ?? 0) || null;
+            }
+          }
+
+          // Detect accent-only suspects among deduplicated words
+          const dedupedWords = Array.from(byKey.values());
+          const byAccentless = new Map<string, string[]>();
+          for (const w of dedupedWords) {
+            const ak = normalizeFrenchAccentlessKey(w.word);
+            const arr = byAccentless.get(ak) ?? [];
+            arr.push(w.word);
+            byAccentless.set(ak, arr);
+          }
+          for (const group of byAccentless.values()) {
+            if (group.length > 1) {
+              accentSuspects.push({ deckId: d.id, deckName: d.name, words: group });
             }
           }
 
@@ -779,7 +1105,7 @@ export async function POST(req: NextRequest) {
             });
           }
 
-          return { ...d, words: Array.from(byKey.values()) };
+          return { ...d, words: dedupedWords };
         });
 
         if (report.length > 0) await saveDecks(nextDecks);
@@ -796,6 +1122,7 @@ export async function POST(req: NextRequest) {
                     dryRun,
                     totalRemoved: report.reduce((s, r) => s + r.removedCount, 0),
                     details: report,
+                    accentSuspects: accentSuspects.length > 0 ? accentSuspects : undefined,
                   },
                   null,
                   2
@@ -806,25 +1133,72 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      // 10. generate_french_quiz (mode-specific formatting + POS distractors + fallback warning)
+      // 10. generate_french_quiz (resolveDeck + weakness + filter + foolproof + gender-agreement)
       if (toolName === 'generate_french_quiz') {
-        const deckId = typeof args.deckId === 'string' ? args.deckId.trim() : '';
+        const deckIdInput = typeof args.deckId === 'string' ? args.deckId.trim() : '';
         const mode = (typeof args.mode === 'string' ? args.mode : 'zh-to-fr') as QuizMode;
+        const filter = typeof args.filter === 'string' ? args.filter : 'all';
+        const prioritizeWeakness =
+          args.prioritizeWeakness !== undefined ? Boolean(args.prioritizeWeakness) : true;
+        const mixGenderDistractors = Boolean(args.mixGenderDistractors);
         const count = Math.min(20, Math.max(1, Number(args.count ?? 1) || 1));
         const excludeIds = Array.isArray(args.excludeWordIds)
           ? args.excludeWordIds.map(String)
           : [];
 
-        const allPool = decks.flatMap((d) =>
+        const allPool: WordWithDeck[] = decks.flatMap((d) =>
           d.words.map((w) => ({ ...w, deckId: d.id, deckName: d.name }))
         );
-        const deckPool = deckId
-          ? decks
-              .filter((d) => d.id === deckId)
-              .flatMap((d) => d.words.map((w) => ({ ...w, deckId: d.id, deckName: d.name })))
-          : allPool;
 
-        if (deckPool.length === 0) {
+        let deckPool: WordWithDeck[];
+        if (deckIdInput) {
+          const resolved = resolveDeck(decks, deckIdInput);
+          if (!resolved) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: id ?? null,
+              error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
+            });
+          }
+          deckPool = resolved.words.map((w) => ({
+            ...w,
+            deckId: resolved.id,
+            deckName: resolved.name,
+          }));
+        } else {
+          deckPool = decks
+            .filter((d) => !d.belowDivider)
+            .flatMap((d) => d.words.map((w) => ({ ...w, deckId: d.id, deckName: d.name })));
+          if (deckPool.length === 0) deckPool = allPool;
+        }
+
+        const warnings: string[] = [];
+
+        // Apply weakness/unreviewed/mastered filter
+        let filteredPool = deckPool;
+        if (filter === 'weak') {
+          filteredPool = deckPool.filter((w) => w.wrong > 0 && w.wrong >= w.correct);
+          if (filteredPool.length === 0) {
+            warnings.push('目前沒有符合 weak 條件的單字，已自動退回使用整個單字集出題。');
+            filteredPool = deckPool;
+          }
+        } else if (filter === 'unreviewed') {
+          filteredPool = deckPool.filter((w) => w.correct === 0 && w.wrong === 0);
+          if (filteredPool.length === 0) {
+            warnings.push('目前沒有尚未複習（unreviewed）的單字，已自動退回使用整個單字集出題。');
+            filteredPool = deckPool;
+          }
+        } else if (filter === 'mastered') {
+          filteredPool = deckPool.filter(
+            (w) => w.correct >= 2 && w.correct / (w.correct + w.wrong) >= 0.7
+          );
+          if (filteredPool.length === 0) {
+            warnings.push('目前沒有符合 mastered 條件的單字，已自動退回使用整個單字集出題。');
+            filteredPool = deckPool;
+          }
+        }
+
+        if (filteredPool.length === 0) {
           return jsonResponse({
             jsonrpc: '2.0',
             id: id ?? null,
@@ -832,10 +1206,9 @@ export async function POST(req: NextRequest) {
           });
         }
 
-        const warnings: string[] = [];
         if (mode !== 'hint-fill' && deckPool.length < 4) {
           warnings.push(
-            `指定單字集僅有 ${deckPool.length} 個單字，不足 4 個選擇題選項；已自動從其他單字集補齊同詞性干擾選項。`
+            `指定單字集僅有 ${deckPool.length} 個單字，不足 4 個選擇題選項；已自動從其他單字集補齊干擾選項。`
           );
         }
 
@@ -843,7 +1216,10 @@ export async function POST(req: NextRequest) {
         const questions = [];
 
         for (let i = 0; i < count; i++) {
-          const rawQ = generateDynamicQuestion(deckPool, mode, recentTracker, allPool);
+          const rawQ = generateDynamicQuestion(filteredPool, mode, recentTracker, allPool, {
+            prioritizeWeakness,
+            mixGenderDistractors,
+          });
           if (!rawQ) break;
           recentTracker.push(rawQ.target.id);
 
@@ -894,12 +1270,13 @@ export async function POST(req: NextRequest) {
                 example: target.example,
               },
             });
-          } else if (mode === 'cloze') {
+          } else if (mode === 'cloze' || mode === 'gender-agreement') {
             const { clozeSentence, omitOptionArticle } = makeClozeWithMeta(
               target.example,
               target.word
             );
             const formatOpt = (w: string) => (omitOptionArticle ? stripFrenchArticle(w) : w);
+            const targetCat = normalizePosCategory(target.pos);
             questions.push({
               mode,
               wordId: target.id,
@@ -907,6 +1284,13 @@ export async function POST(req: NextRequest) {
               clozeSentence,
               sentenceTranslation: target.exampleZh || target.meaning,
               posHint: target.pos,
+              ...(mode === 'gender-agreement'
+                ? {
+                    grammarFocus: 'gender-agreement',
+                    targetGender:
+                      targetCat === 'noun_f' ? 'f' : targetCat === 'noun_m' ? 'm' : undefined,
+                  }
+                : {}),
               options: options.map((o) => ({
                 wordId: o.id,
                 text: formatOpt(o.word),
@@ -932,6 +1316,8 @@ export async function POST(req: NextRequest) {
                 text: JSON.stringify(
                   {
                     mode,
+                    filter,
+                    prioritizeWeakness,
                     count: questions.length,
                     warnings: warnings.length > 0 ? warnings : undefined,
                     questions,
@@ -993,6 +1379,501 @@ export async function POST(req: NextRequest) {
           result: {
             content: [
               { type: 'text', text: JSON.stringify({ dryRun, recordedCount }, null, 2) },
+            ],
+          },
+        });
+      }
+
+      // 12. push_french_quiz_items (quiz_buckets + questionHash dedup + auto-distractors)
+      if (toolName === 'push_french_quiz_items') {
+        const deckIdInput = String(args.deckId || '');
+        const targetDeck = resolveDeck(decks, deckIdInput);
+        if (!targetDeck) {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
+          });
+        }
+
+        const rawItems = Array.isArray(args.items)
+          ? (args.items as Record<string, unknown>[])
+          : [];
+        if (rawItems.length === 0) {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: 'items 陣列不能為空' },
+          });
+        }
+
+        const deckWordsWithMeta: WordWithDeck[] = targetDeck.words.map((w) => ({
+          ...w,
+          deckId: targetDeck.id,
+          deckName: targetDeck.name,
+        }));
+        const allWordsWithMeta: WordWithDeck[] = decks.flatMap((d) =>
+          d.words.map((w) => ({ ...w, deckId: d.id, deckName: d.name }))
+        );
+        const wordByDedupKey = new Map<string, WordWithDeck>();
+        for (const w of deckWordsWithMeta) {
+          wordByDedupKey.set(normalizeFrenchDedupKey(w.word), w);
+        }
+
+        const now = Date.now();
+        const prepared: QuizBucketItem[] = [];
+        let autoDistractorCount = 0;
+
+        rawItems.forEach((raw, idx) => {
+          const type = String(raw.type || 'multiple_choice_cloze') as QuizItemType;
+          const question = String(raw.question || '').trim();
+          const answer = String(raw.answer || '').trim();
+          if (!question || !answer) return;
+
+          const targetWordRaw = String(raw.targetWord || answer).trim();
+          const matchedWord =
+            (raw.wordId
+              ? deckWordsWithMeta.find((w) => w.id === String(raw.wordId))
+              : undefined) || wordByDedupKey.get(normalizeFrenchDedupKey(targetWordRaw));
+
+          let options: string[] | undefined = Array.isArray(raw.options)
+            ? raw.options.map((o) => String(o).trim()).filter(Boolean)
+            : undefined;
+
+          // Token-saving auto-distractors for multiple_choice_cloze
+          if (type === 'multiple_choice_cloze' && (!options || options.length < 2)) {
+            const answerHasArticle = hasLeadingArticle(answer);
+            const syntheticTarget: WordWithDeck = matchedWord || {
+              id: `synthetic-${idx}`,
+              word: targetWordRaw,
+              pos: 'n.',
+              meaning: '',
+              correct: 0,
+              wrong: 0,
+              lastReviewed: null,
+              deckId: targetDeck.id,
+              deckName: targetDeck.name,
+            };
+            const distractors = selectSmartDistractors(
+              syntheticTarget,
+              deckWordsWithMeta,
+              allWordsWithMeta,
+              3
+            );
+            const formattedDistractors = distractors.map((d) =>
+              answerHasArticle ? d.word : stripFrenchArticle(d.word)
+            );
+            options = [answer, ...formattedDistractors].sort(() => Math.random() - 0.5);
+            autoDistractorCount++;
+          }
+
+          const questionHash = computeQuestionHash({
+            deckId: targetDeck.id,
+            type,
+            question,
+            answer,
+          });
+
+          prepared.push({
+            id: `qi-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            deckId: targetDeck.id,
+            ...(matchedWord ? { wordId: matchedWord.id } : raw.wordId ? { wordId: String(raw.wordId) } : {}),
+            targetWord: targetWordRaw,
+            ...(Array.isArray(raw.targetWords)
+              ? { targetWords: raw.targetWords.map((t) => String(t).trim()).filter(Boolean) }
+              : {}),
+            type,
+            question,
+            ...(options ? { options } : {}),
+            answer,
+            ...(Array.isArray(raw.answers)
+              ? { answers: raw.answers.map((a) => String(a).trim()).filter(Boolean) }
+              : {}),
+            ...(raw.explanation ? { explanation: String(raw.explanation).trim() } : {}),
+            ...(raw.translation ? { translation: String(raw.translation).trim() } : {}),
+            ...(raw.source ? { source: String(raw.source).trim() } : {}),
+            questionHash,
+            createdAt: now,
+          });
+        });
+
+        const result = await pushQuizItemsToBuckets(resolvedId, prepared, dryRun);
+
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    dryRun,
+                    deckId: targetDeck.id,
+                    deckName: targetDeck.name,
+                    addedCount: result.addedCount,
+                    skippedDuplicateCount: result.skippedDuplicateCount,
+                    autoDistractorCount,
+                    bucketsWritten: result.bucketsWritten,
+                    totalQuizItemsInStore: result.totalCount,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          },
+        });
+      }
+
+      // 13. get_french_quiz_items
+      if (toolName === 'get_french_quiz_items') {
+        const deckIdInput = typeof args.deckId === 'string' ? args.deckId.trim() : '';
+        let resolvedDeckId = '';
+        if (deckIdInput) {
+          const resolved = resolveDeck(decks, deckIdInput);
+          if (!resolved) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: id ?? null,
+              error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
+            });
+          }
+          resolvedDeckId = resolved.id;
+        }
+
+        const typeFilter = typeof args.type === 'string' ? args.type.trim() : '';
+        const wordIdFilter = typeof args.wordId === 'string' ? args.wordId.trim() : '';
+        const targetWordFilter =
+          typeof args.targetWord === 'string'
+            ? normalizeFrenchDedupKey(args.targetWord)
+            : '';
+        const sourceFilter =
+          typeof args.source === 'string' ? args.source.trim().toLowerCase() : '';
+        const random = Boolean(args.random);
+        const offset = Math.max(0, Number(args.offset ?? 0) || 0);
+        const limit = Math.min(100, Math.max(1, Number(args.limit ?? 20) || 20));
+
+        let items = await loadAllQuizItems(resolvedId);
+
+        if (resolvedDeckId) items = items.filter((i) => i.deckId === resolvedDeckId);
+        if (typeFilter) items = items.filter((i) => i.type === typeFilter);
+        if (wordIdFilter) items = items.filter((i) => i.wordId === wordIdFilter);
+        if (targetWordFilter) {
+          items = items.filter(
+            (i) =>
+              normalizeFrenchDedupKey(i.targetWord) === targetWordFilter ||
+              (Array.isArray(i.targetWords) &&
+                i.targetWords.some((tw) => normalizeFrenchDedupKey(tw) === targetWordFilter))
+          );
+        }
+        if (sourceFilter) {
+          items = items.filter((i) => (i.source || '').toLowerCase().includes(sourceFilter));
+        }
+
+        if (random) {
+          items = [...items].sort(() => Math.random() - 0.5);
+        }
+
+        const total = items.length;
+        const sliced = items.slice(offset, offset + limit);
+
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    total,
+                    offset,
+                    limit,
+                    hasMore: offset + limit < total,
+                    items: sliced,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          },
+        });
+      }
+
+      // 14. diff_french_decks
+      if (toolName === 'diff_french_decks') {
+        const sourceInput = String(args.sourceDeckId || '');
+        const targetInput = String(args.targetDeckId || '');
+        const sourceDeck = resolveDeck(decks, sourceInput);
+        const targetDeck = resolveDeck(decks, targetInput);
+
+        if (!sourceDeck) {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: deckNotFoundMessage(decks, sourceInput) },
+          });
+        }
+        if (!targetDeck) {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: deckNotFoundMessage(decks, targetInput) },
+          });
+        }
+
+        const sourceKeys = new Map<string, VocabWord>();
+        for (const w of sourceDeck.words) {
+          sourceKeys.set(normalizeFrenchDedupKey(w.word), w);
+        }
+        const targetKeys = new Map<string, VocabWord>();
+        for (const w of targetDeck.words) {
+          targetKeys.set(normalizeFrenchDedupKey(w.word), w);
+        }
+
+        const onlyInSource: { id: string; word: string; pos: string; meaning: string }[] = [];
+        const onlyInTarget: { id: string; word: string; pos: string; meaning: string }[] = [];
+        let inBothCount = 0;
+
+        for (const [k, w] of sourceKeys.entries()) {
+          if (targetKeys.has(k)) inBothCount++;
+          else onlyInSource.push({ id: w.id, word: w.word, pos: w.pos, meaning: w.meaning });
+        }
+        for (const [k, w] of targetKeys.entries()) {
+          if (!sourceKeys.has(k)) {
+            onlyInTarget.push({ id: w.id, word: w.word, pos: w.pos, meaning: w.meaning });
+          }
+        }
+
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    sourceDeck: { id: sourceDeck.id, name: sourceDeck.name, wordCount: sourceDeck.words.length },
+                    targetDeck: { id: targetDeck.id, name: targetDeck.name, wordCount: targetDeck.words.length },
+                    inBothCount,
+                    onlyInSourceCount: onlyInSource.length,
+                    onlyInTargetCount: onlyInTarget.length,
+                    onlyInSource,
+                    onlyInTarget,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          },
+        });
+      }
+
+      // 15. merge_french_decks
+      if (toolName === 'merge_french_decks') {
+        const sourceInput = String(args.sourceDeckId || '');
+        const targetInput = String(args.targetDeckId || '');
+        const deleteSource = Boolean(args.deleteSource);
+        const sourceDeck = resolveDeck(decks, sourceInput);
+        const targetDeck = resolveDeck(decks, targetInput);
+
+        if (!sourceDeck) {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: deckNotFoundMessage(decks, sourceInput) },
+          });
+        }
+        if (!targetDeck) {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: deckNotFoundMessage(decks, targetInput) },
+          });
+        }
+        if (sourceDeck.id === targetDeck.id) {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: '來源單字集與目標單字集不能相同' },
+          });
+        }
+
+        const mergedByKey = new Map<string, VocabWord>();
+        for (const w of targetDeck.words) {
+          mergedByKey.set(normalizeFrenchDedupKey(w.word), { ...w });
+        }
+
+        let addedCount = 0;
+        let mergedDuplicateCount = 0;
+        const addedWords: string[] = [];
+
+        for (const w of sourceDeck.words) {
+          const key = normalizeFrenchDedupKey(w.word);
+          const existing = mergedByKey.get(key);
+          if (existing) {
+            mergedDuplicateCount++;
+            if (!hasLeadingArticle(existing.word) && hasLeadingArticle(w.word)) {
+              existing.word = w.word;
+            }
+            existing.correct += w.correct;
+            existing.wrong += w.wrong;
+            existing.ipa = existing.ipa || w.ipa;
+            existing.example = existing.example || w.example;
+            existing.exampleZh = existing.exampleZh || w.exampleZh;
+            existing.lastReviewed =
+              Math.max(existing.lastReviewed ?? 0, w.lastReviewed ?? 0) || null;
+          } else {
+            mergedByKey.set(key, { ...w });
+            addedCount++;
+            addedWords.push(w.word);
+          }
+        }
+
+        const mergedWords = Array.from(mergedByKey.values());
+        let nextDecks = decks.map((d) =>
+          d.id === targetDeck.id ? { ...d, words: mergedWords } : d
+        );
+        if (deleteSource) {
+          nextDecks = nextDecks.filter((d) => d.id !== sourceDeck.id);
+        }
+
+        await saveDecks(nextDecks);
+
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    dryRun,
+                    sourceDeck: { id: sourceDeck.id, name: sourceDeck.name },
+                    targetDeck: { id: targetDeck.id, name: targetDeck.name },
+                    addedCount,
+                    mergedDuplicateCount,
+                    resultingTargetWordCount: mergedWords.length,
+                    deletedSource: deleteSource,
+                    addedWords,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          },
+        });
+      }
+
+      // 16. audit_french_quiz_quality
+      if (toolName === 'audit_french_quiz_quality') {
+        const deckIdInput = typeof args.deckId === 'string' ? args.deckId.trim() : '';
+        const limit = Math.min(200, Math.max(1, Number(args.limit ?? 50) || 50));
+
+        let resolvedDeckId = '';
+        if (deckIdInput) {
+          const resolved = resolveDeck(decks, deckIdInput);
+          if (!resolved) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: id ?? null,
+              error: { code: -32602, message: deckNotFoundMessage(decks, deckIdInput) },
+            });
+          }
+          resolvedDeckId = resolved.id;
+        }
+
+        const deckIdSet = new Set(decks.map((d) => d.id));
+        let items = await loadAllQuizItems(resolvedId);
+        if (resolvedDeckId) items = items.filter((i) => i.deckId === resolvedDeckId);
+
+        const issueBreakdown: Record<string, number> = {
+          missing_blank: 0,
+          leaked_hint_letters: 0,
+          hardcoded_option_label: 0,
+          missing_answer_in_options: 0,
+          orphan_deck: 0,
+        };
+        const issues: {
+          id: string;
+          deckId: string;
+          type: QuizItemType;
+          targetWord: string;
+          problems: string[];
+        }[] = [];
+
+        const hardcodedLabelRegex =
+          /(?:選|答案[是為：:]|正確答案[是為：:]|選項|option|answer\s+is)\s*[\(\[（]?[A-D][\)\]）]?(?![a-zA-Z])/i;
+        const leakedHintRegex = /[a-zA-ZÀ-ÿ]\{\{BLANK(?:_\d+)?\}\}|\{\{BLANK(?:_\d+)?\}\}[a-zA-ZÀ-ÿ]/;
+
+        for (const item of items) {
+          const problems: string[] = [];
+
+          if (!/\{\{BLANK(?:_\d+)?\}\}|_{3,}/.test(item.question)) {
+            problems.push('missing_blank');
+            issueBreakdown.missing_blank++;
+          }
+
+          if (item.type === 'multiple_choice_cloze' && leakedHintRegex.test(item.question)) {
+            problems.push('leaked_hint_letters');
+            issueBreakdown.leaked_hint_letters++;
+          }
+
+          if (item.explanation && hardcodedLabelRegex.test(item.explanation)) {
+            problems.push('hardcoded_option_label');
+            issueBreakdown.hardcoded_option_label++;
+          }
+
+          if (
+            item.type === 'multiple_choice_cloze' &&
+            Array.isArray(item.options) &&
+            item.options.length > 0 &&
+            !item.options.some((o) => o.trim().toLowerCase() === item.answer.trim().toLowerCase())
+          ) {
+            problems.push('missing_answer_in_options');
+            issueBreakdown.missing_answer_in_options++;
+          }
+
+          if (!deckIdSet.has(item.deckId)) {
+            problems.push('orphan_deck');
+            issueBreakdown.orphan_deck++;
+          }
+
+          if (problems.length > 0) {
+            issues.push({
+              id: item.id,
+              deckId: item.deckId,
+              type: item.type,
+              targetWord: item.targetWord,
+              problems,
+            });
+          }
+        }
+
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    totalAudited: items.length,
+                    issueCount: issues.length,
+                    issueBreakdown,
+                    issues: issues.slice(0, limit),
+                  },
+                  null,
+                  2
+                ),
+              },
             ],
           },
         });

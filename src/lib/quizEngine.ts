@@ -1,6 +1,12 @@
 import { QuizMode, QuizQuestion, VocabWord } from '@/types/vocu';
+import { isMultiWordPhrase, makeClozeWithMeta } from './masking';
 
 export type WordWithDeck = VocabWord & { deckId: string; deckName: string };
+
+export interface GenerateQuestionOptions {
+  prioritizeWeakness?: boolean;
+  mixGenderDistractors?: boolean;
+}
 
 export function normalizePosCategory(pos?: string): string {
   const p = (pos || '').toLowerCase().trim();
@@ -67,17 +73,108 @@ export function selectSmartDistractors(
   return ordered.slice(0, count);
 }
 
+export function selectGenderAgreementDistractors(
+  target: WordWithDeck,
+  primaryPool: WordWithDeck[],
+  fallbackPool: WordWithDeck[] = [],
+  count = 3
+): WordWithDeck[] {
+  const targetCat = normalizePosCategory(target.pos);
+  const oppositeCat =
+    targetCat === 'noun_f' ? 'noun_m' : targetCat === 'noun_m' ? 'noun_f' : null;
+
+  if (!oppositeCat) {
+    return selectSmartDistractors(target, primaryPool, fallbackPool, count);
+  }
+
+  const seenWords = new Set<string>([target.word.trim().toLowerCase()]);
+  const combined: WordWithDeck[] = [];
+
+  for (const item of [...primaryPool, ...fallbackPool]) {
+    const key = item.word.trim().toLowerCase();
+    if (item.id !== target.id && !seenWords.has(key)) {
+      seenWords.add(key);
+      combined.push(item);
+    }
+  }
+
+  const primaryIds = new Set(primaryPool.map((w) => w.id));
+  const shuffle = <T,>(arr: T[]) => [...arr].sort(() => Math.random() - 0.5);
+
+  // Prioritize opposite-gender nouns from primary pool, then fallback pool, then same-gender nouns
+  const oppositePrimary = shuffle(
+    combined.filter((w) => primaryIds.has(w.id) && normalizePosCategory(w.pos) === oppositeCat)
+  );
+  const oppositeFallback = shuffle(
+    combined.filter((w) => !primaryIds.has(w.id) && normalizePosCategory(w.pos) === oppositeCat)
+  );
+  const sameGenderPrimary = shuffle(
+    combined.filter((w) => primaryIds.has(w.id) && normalizePosCategory(w.pos) === targetCat)
+  );
+
+  // Aim for at least 2 opposite-gender distractors + 1 same-gender (or all opposite if available)
+  const picked: WordWithDeck[] = [];
+  const used = new Set<string>();
+  const takeFrom = (list: WordWithDeck[], maxToTake: number) => {
+    let taken = 0;
+    for (const item of list) {
+      if (picked.length >= count || taken >= maxToTake) break;
+      if (!used.has(item.id)) {
+        used.add(item.id);
+        picked.push(item);
+        taken++;
+      }
+    }
+  };
+
+  takeFrom([...oppositePrimary, ...oppositeFallback], Math.max(2, count - 1));
+  takeFrom(sameGenderPrimary, count - picked.length);
+  if (picked.length < count) {
+    const fallback = selectSmartDistractors(target, primaryPool, fallbackPool, count + picked.length);
+    takeFrom(fallback, count - picked.length);
+  }
+
+  return picked.slice(0, count);
+}
+
 export function generateDynamicQuestion(
   pool: WordWithDeck[],
   mode: QuizMode,
   recentIds: string[],
-  fallbackPool: WordWithDeck[] = []
+  fallbackPool: WordWithDeck[] = [],
+  options: GenerateQuestionOptions = {}
 ): QuizQuestion | null {
-  const candidatesPool =
-    mode === 'cloze'
-      ? pool.filter((w) => w.example && w.example.trim().length > 0)
-      : pool;
-  const effectivePool = candidatesPool.length > 0 ? candidatesPool : pool;
+  const { prioritizeWeakness = true, mixGenderDistractors = false } = options;
+
+  let effectivePool = pool;
+
+  if (mode === 'cloze' || mode === 'gender-agreement') {
+    const withMatchedCloze = pool.filter(
+      (w) => w.example && w.example.trim().length > 0 && makeClozeWithMeta(w.example, w.word).matched
+    );
+    if (mode === 'gender-agreement') {
+      const genderedMatched = withMatchedCloze.filter((w) => {
+        const cat = normalizePosCategory(w.pos);
+        return cat === 'noun_f' || cat === 'noun_m';
+      });
+      if (genderedMatched.length > 0) {
+        effectivePool = genderedMatched;
+      } else if (withMatchedCloze.length > 0) {
+        effectivePool = withMatchedCloze;
+      } else {
+        const withExample = pool.filter((w) => w.example && w.example.trim().length > 0);
+        effectivePool = withExample.length > 0 ? withExample : pool;
+      }
+    } else if (withMatchedCloze.length > 0) {
+      effectivePool = withMatchedCloze;
+    } else {
+      const withExample = pool.filter((w) => w.example && w.example.trim().length > 0);
+      effectivePool = withExample.length > 0 ? withExample : pool;
+    }
+  } else if (mode === 'hint-fill') {
+    const singleWords = pool.filter((w) => !isMultiWordPhrase(w.word));
+    effectivePool = singleWords.length > 0 ? singleWords : pool;
+  }
 
   if (effectivePool.length === 0) return null;
 
@@ -86,28 +183,36 @@ export function generateDynamicQuestion(
   let candidates = effectivePool.filter((w) => !blocked.has(w.id));
   if (candidates.length === 0) candidates = effectivePool;
 
-  const weighted = candidates.map((w) => {
-    const score = (w.wrong + 1) * 2 - w.correct * 0.5;
-    return { w, weight: Math.max(0.4, score) };
-  });
+  let target: WordWithDeck;
+  if (prioritizeWeakness) {
+    const weighted = candidates.map((w) => {
+      const score = (w.wrong + 1) * 2 - w.correct * 0.5;
+      return { w, weight: Math.max(0.4, score) };
+    });
 
-  const totalWeight = weighted.reduce((sum, item) => sum + item.weight, 0);
-  let r = Math.random() * totalWeight;
-  let target = weighted[0].w;
-  for (const item of weighted) {
-    r -= item.weight;
-    if (r <= 0) {
-      target = item.w;
-      break;
+    const totalWeight = weighted.reduce((sum, item) => sum + item.weight, 0);
+    let r = Math.random() * totalWeight;
+    target = weighted[0].w;
+    for (const item of weighted) {
+      r -= item.weight;
+      if (r <= 0) {
+        target = item.w;
+        break;
+      }
     }
+  } else {
+    target = candidates[Math.floor(Math.random() * candidates.length)];
   }
 
-  const distractors = selectSmartDistractors(target, pool, fallbackPool, 3);
-  const options = [target, ...distractors].sort(() => Math.random() - 0.5);
+  const useGenderMix = mode === 'gender-agreement' || mixGenderDistractors;
+  const distractors = useGenderMix
+    ? selectGenderAgreementDistractors(target, pool, fallbackPool, 3)
+    : selectSmartDistractors(target, pool, fallbackPool, 3);
+  const quizOptions = [target, ...distractors].sort(() => Math.random() - 0.5);
 
   return {
     target,
-    options,
+    options: quizOptions,
     mode,
   };
 }

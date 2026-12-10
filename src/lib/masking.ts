@@ -35,11 +35,28 @@ export function stripFrenchArticle(word: string): string {
     .trim();
 }
 
+export function stripAccents(str: string): string {
+  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+export function normalizeFrenchDedupKey(word: string): string {
+  return stripFrenchArticle(word).toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+export function normalizeFrenchAccentlessKey(word: string): string {
+  return stripAccents(normalizeFrenchDedupKey(word));
+}
+
+export function isMultiWordPhrase(word: string): boolean {
+  const bare = stripFrenchArticle(word).trim();
+  return /\s+/.test(bare);
+}
+
 export function makeClozeWithMeta(
   example: string | undefined,
   word: string
-): { clozeSentence: string; omitOptionArticle: boolean } {
-  if (!example) return { clozeSentence: '_____', omitOptionArticle: false };
+): { clozeSentence: string; omitOptionArticle: boolean; matched: boolean } {
+  if (!example) return { clozeSentence: '_____', omitOptionArticle: false, matched: false };
 
   const fullWord = word.trim();
   const bareWord = stripFrenchArticle(fullWord);
@@ -52,6 +69,7 @@ export function makeClozeWithMeta(
       return {
         clozeSentence: example.replace(exactFull, '_____'),
         omitOptionArticle: false,
+        matched: true,
       };
     }
   }
@@ -63,6 +81,7 @@ export function makeClozeWithMeta(
       return {
         clozeSentence: example.replace(exactBare, '_____'),
         omitOptionArticle: true,
+        matched: true,
       };
     }
   }
@@ -76,6 +95,7 @@ export function makeClozeWithMeta(
       return {
         clozeSentence: example.replace(stemRegex, '_____'),
         omitOptionArticle: hasArticleInWord,
+        matched: true,
       };
     }
   }
@@ -83,6 +103,7 @@ export function makeClozeWithMeta(
   return {
     clozeSentence: `${example} ( _____ )`,
     omitOptionArticle: hasArticleInWord,
+    matched: false,
   };
 }
 
