@@ -1349,6 +1349,15 @@ export async function POST(req: NextRequest) {
 
         const now = Date.now();
         let recordedCount = 0;
+        const newHistoryEntries: {
+          id: string;
+          wordId: string;
+          word: string;
+          meaning: string;
+          mode: QuizMode;
+          isCorrect: boolean;
+          timestamp: number;
+        }[] = [];
 
         const nextDecks = decks.map((d) => ({
           ...d,
@@ -1359,8 +1368,18 @@ export async function POST(req: NextRequest) {
             let addWrong = 0;
             for (const r of matching) {
               recordedCount++;
-              if (r.isCorrect) addCorrect++;
+              const ok = Boolean(r.isCorrect);
+              if (ok) addCorrect++;
               else addWrong++;
+              newHistoryEntries.push({
+                id: `h-${now}-${recordedCount}-${Math.random().toString(36).slice(2, 6)}`,
+                wordId: w.id,
+                word: w.word,
+                meaning: w.meaning,
+                mode: (typeof r.mode === 'string' ? r.mode : 'zh-to-fr') as QuizMode,
+                isCorrect: ok,
+                timestamp: now,
+              });
             }
             return {
               ...w,
@@ -1371,7 +1390,14 @@ export async function POST(req: NextRequest) {
           }),
         }));
 
-        if (recordedCount > 0) await saveDecks(nextDecks);
+        if (recordedCount > 0 && !dryRun) {
+          await saveToFirestore(resolvedId, {
+            decks: nextDecks,
+            history: [...newHistoryEntries, ...(cloud?.history ?? [])].slice(0, 200),
+            profile: cloud?.profile ?? { name: '法文學習者', dailyGoal: 20 },
+            updatedAt: now,
+          });
+        }
 
         return jsonResponse({
           jsonrpc: '2.0',
@@ -1458,12 +1484,20 @@ export async function POST(req: NextRequest) {
               syntheticTarget,
               deckWordsWithMeta,
               allWordsWithMeta,
-              3
+              6
             );
-            const formattedDistractors = distractors.map((d) =>
-              answerHasArticle ? d.word : stripFrenchArticle(d.word)
-            );
-            options = [answer, ...formattedDistractors].sort(() => Math.random() - 0.5);
+            const seenOpt = new Set<string>([answer.toLowerCase()]);
+            const uniqueDistractors: string[] = [];
+            for (const d of distractors) {
+              const formatted = (answerHasArticle ? d.word : stripFrenchArticle(d.word)).trim();
+              const lower = formatted.toLowerCase();
+              if (formatted && !seenOpt.has(lower)) {
+                seenOpt.add(lower);
+                uniqueDistractors.push(formatted);
+                if (uniqueDistractors.length === 3) break;
+              }
+            }
+            options = [answer, ...uniqueDistractors].sort(() => Math.random() - 0.5);
             autoDistractorCount++;
           }
 

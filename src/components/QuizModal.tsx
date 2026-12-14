@@ -5,7 +5,7 @@ import { X, Volume2, Check, ArrowRight, RotateCcw } from 'lucide-react';
 import { useVocu } from '@/context/VocuContext';
 import { QuizMode, QuizQuestion } from '@/types/vocu';
 import { generateDynamicQuestion } from '@/lib/quizEngine';
-import { getHintPattern, makeClozeSentence } from '@/lib/masking';
+import { getHintPattern, makeClozeWithMeta, stripFrenchArticle } from '@/lib/masking';
 import { FRENCH_ACCENTS } from '@/lib/seedData';
 
 interface QuizModalProps {
@@ -96,6 +96,7 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
               <option value="fr-to-zh">看法選中</option>
               <option value="hint-fill">首尾字母填空</option>
               <option value="cloze">單句克漏字</option>
+              <option value="gender-agreement">陰陽性強化</option>
             </select>
             <span className="text-xs text-zinc-400">連續答對：{streak}</span>
             <button
@@ -242,39 +243,50 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
               </form>
             )}
 
-            {question.mode === 'cloze' && (
-              <>
-                <h2 className="text-xl font-semibold leading-relaxed text-white">
-                  {makeClozeSentence(question.target.example, question.target.word)}
-                </h2>
-                <p className="mt-1 mb-5 text-xs text-zinc-400">
-                  {question.target.exampleZh || question.target.meaning}
-                </p>
-                <div className="grid gap-2.5">
-                  {question.options.map((opt) => {
-                    let style = 'border-zinc-800 bg-zinc-900 text-zinc-100 hover:border-zinc-600';
-                    if (feedback) {
-                      if (opt.id === question.target.id) {
-                        style = 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
-                      } else if (opt.id === selectedId) {
-                        style = 'border-red-500/50 bg-red-500/15 text-red-300';
-                      }
-                    }
-                    return (
-                      <button
-                        key={opt.id}
-                        disabled={!!feedback}
-                        onClick={() => handleSelectOption(opt.id)}
-                        className={`flex items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
-                      >
-                        <span>{opt.word}</span>
-                        <span className="text-xs text-zinc-500">{opt.pos}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            )}
+            {(question.mode === 'cloze' || question.mode === 'gender-agreement') &&
+              (() => {
+                const { clozeSentence, omitOptionArticle } = makeClozeWithMeta(
+                  question.target.example,
+                  question.target.word
+                );
+                const formatOpt = (w: string) => (omitOptionArticle ? stripFrenchArticle(w) : w);
+                const hideGenderPos = question.mode === 'gender-agreement' && !feedback;
+                return (
+                  <>
+                    <h2 className="text-xl font-semibold leading-relaxed text-white">
+                      {clozeSentence}
+                    </h2>
+                    <p className="mt-1 mb-5 text-xs text-zinc-400">
+                      {question.target.exampleZh || question.target.meaning}
+                    </p>
+                    <div className="grid gap-2.5">
+                      {question.options.map((opt) => {
+                        let style = 'border-zinc-800 bg-zinc-900 text-zinc-100 hover:border-zinc-600';
+                        if (feedback) {
+                          if (opt.id === question.target.id) {
+                            style = 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
+                          } else if (opt.id === selectedId) {
+                            style = 'border-red-500/50 bg-red-500/15 text-red-300';
+                          }
+                        }
+                        return (
+                          <button
+                            key={opt.id}
+                            disabled={!!feedback}
+                            onClick={() => handleSelectOption(opt.id)}
+                            className={`flex items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
+                          >
+                            <span>{formatOpt(opt.word)}</span>
+                            {!hideGenderPos && (
+                              <span className="text-xs text-zinc-500">{opt.pos}</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()}
 
             {feedback && (
               <div

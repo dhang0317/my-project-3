@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { CustomQuestion, Deck, QuizHistoryItem, QuizMode, UserProfile, VocabWord } from '@/types/vocu';
 import { INITIAL_DECKS } from '@/lib/seedData';
 import { loadFromFirestore, saveToFirestore, subscribeToFirestore } from '@/lib/firestoreSync';
@@ -43,6 +43,27 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   const [customQuestions, setCustomQuestions] = useState<CustomQuestion[]>([]);
   const [syncId, setSyncId] = useState<string>('default-fr-user');
   const [hydrated, setHydrated] = useState(false);
+
+  const latestRef = useRef({ decks, history, profile, customQuestions, syncId });
+  latestRef.current = { decks, history, profile, customQuestions, syncId };
+
+  const persistToCloud = (patch: {
+    decks?: Deck[];
+    history?: QuizHistoryItem[];
+    profile?: UserProfile;
+    customQuestions?: CustomQuestion[];
+  }) => {
+    const cur = latestRef.current;
+    const id = cur.syncId.trim();
+    if (!id) return;
+    void saveToFirestore(id, {
+      decks: patch.decks ?? cur.decks,
+      history: patch.history ?? cur.history,
+      profile: patch.profile ?? cur.profile,
+      customQuestions: patch.customQuestions ?? cur.customQuestions,
+      updatedAt: Date.now(),
+    });
+  };
 
   useEffect(() => {
     try {
@@ -130,7 +151,9 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       description: description.trim() || '自訂法文單字集',
       words: [],
     };
-    setDecks((prev) => [...prev, newDeck]);
+    const nextDecks = [...latestRef.current.decks, newDeck];
+    setDecks(nextDecks);
+    persistToCloud({ decks: nextDecks });
   };
 
   const addWord = (
@@ -144,9 +167,11 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       wrong: 0,
       lastReviewed: null,
     };
-    setDecks((prev) =>
-      prev.map((d) => (d.id === deckId ? { ...d, words: [item, ...d.words] } : d))
+    const nextDecks = latestRef.current.decks.map((d) =>
+      d.id === deckId ? { ...d, words: [item, ...d.words] } : d
     );
+    setDecks(nextDecks);
+    persistToCloud({ decks: nextDecks });
   };
 
   const importWords = (
@@ -160,37 +185,37 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       wrong: 0,
       lastReviewed: null,
     }));
-    setDecks((prev) =>
-      prev.map((d) => (d.id === deckId ? { ...d, words: [...items, ...d.words] } : d))
+    const nextDecks = latestRef.current.decks.map((d) =>
+      d.id === deckId ? { ...d, words: [...items, ...d.words] } : d
     );
+    setDecks(nextDecks);
+    persistToCloud({ decks: nextDecks });
   };
 
   const deleteWord = (deckId: string, wordId: string) => {
-    setDecks((prev) =>
-      prev.map((d) =>
-        d.id === deckId ? { ...d, words: d.words.filter((w) => w.id !== wordId) } : d
-      )
+    const nextDecks = latestRef.current.decks.map((d) =>
+      d.id === deckId ? { ...d, words: d.words.filter((w) => w.id !== wordId) } : d
     );
+    setDecks(nextDecks);
+    persistToCloud({ decks: nextDecks });
   };
 
   const recordQuizResult = (word: VocabWord, mode: QuizMode, isCorrect: boolean) => {
     const now = Date.now();
-    setDecks((prev) =>
-      prev.map((d) => ({
-        ...d,
-        words: d.words.map((w) =>
-          w.id === word.id
-            ? {
-                ...w,
-                correct: isCorrect ? w.correct + 1 : w.correct,
-                wrong: isCorrect ? w.wrong : w.wrong + 1,
-                lastReviewed: now,
-              }
-            : w
-        ),
-      }))
-    );
-    setHistory((prev) => [
+    const nextDecks = latestRef.current.decks.map((d) => ({
+      ...d,
+      words: d.words.map((w) =>
+        w.id === word.id
+          ? {
+              ...w,
+              correct: isCorrect ? w.correct + 1 : w.correct,
+              wrong: isCorrect ? w.wrong : w.wrong + 1,
+              lastReviewed: now,
+            }
+          : w
+      ),
+    }));
+    const nextHistory: QuizHistoryItem[] = [
       {
         id: `h-${now}-${Math.random().toString(36).slice(2, 6)}`,
         wordId: word.id,
@@ -200,8 +225,11 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         isCorrect,
         timestamp: now,
       },
-      ...prev.slice(0, 199),
-    ]);
+      ...latestRef.current.history.slice(0, 199),
+    ];
+    setDecks(nextDecks);
+    setHistory(nextHistory);
+    persistToCloud({ decks: nextDecks, history: nextHistory });
   };
 
   const addCustomQuestion = (
@@ -214,7 +242,9 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       wrong: 0,
       lastReviewed: null,
     };
-    setCustomQuestions((prev) => [item, ...prev]);
+    const nextQuestions = [item, ...latestRef.current.customQuestions];
+    setCustomQuestions(nextQuestions);
+    persistToCloud({ customQuestions: nextQuestions });
   };
 
   const importCustomQuestions = (
@@ -227,31 +257,41 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       wrong: 0,
       lastReviewed: null,
     }));
-    setCustomQuestions((prev) => [...items, ...prev]);
+    const nextQuestions = [...items, ...latestRef.current.customQuestions];
+    setCustomQuestions(nextQuestions);
+    persistToCloud({ customQuestions: nextQuestions });
   };
 
   const deleteCustomQuestion = (id: string) => {
-    setCustomQuestions((prev) => prev.filter((q) => q.id !== id));
+    const nextQuestions = latestRef.current.customQuestions.filter((q) => q.id !== id);
+    setCustomQuestions(nextQuestions);
+    persistToCloud({ customQuestions: nextQuestions });
   };
 
   const recordCustomQuestionResult = (id: string, isCorrect: boolean) => {
     const now = Date.now();
-    setCustomQuestions((prev) =>
-      prev.map((q) =>
-        q.id === id
-          ? {
-              ...q,
-              correct: isCorrect ? q.correct + 1 : q.correct,
-              wrong: isCorrect ? q.wrong : q.wrong + 1,
-              lastReviewed: now,
-            }
-          : q
-      )
+    const nextQuestions = latestRef.current.customQuestions.map((q) =>
+      q.id === id
+        ? {
+            ...q,
+            correct: isCorrect ? q.correct + 1 : q.correct,
+            wrong: isCorrect ? q.wrong : q.wrong + 1,
+            lastReviewed: now,
+          }
+        : q
     );
+    setCustomQuestions(nextQuestions);
+    persistToCloud({ customQuestions: nextQuestions });
   };
 
-  const updateProfile = (next: UserProfile) => setProfile(next);
-  const clearHistory = () => setHistory([]);
+  const updateProfile = (next: UserProfile) => {
+    setProfile(next);
+    persistToCloud({ profile: next });
+  };
+  const clearHistory = () => {
+    setHistory([]);
+    persistToCloud({ history: [] });
+  };
 
   const syncToCloud = async (customSyncId?: string) => {
     const id = (customSyncId ?? syncId).trim();
