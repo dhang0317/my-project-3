@@ -29,9 +29,33 @@ export default function VocuApp() {
       <header className="sticky top-0 z-40 border-b border-zinc-900 bg-black/80 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
           <div className="flex items-center gap-2.5">
-            <div className="grid h-7 w-7 place-items-center rounded-lg bg-white text-xs font-bold text-black">
-              V
-            </div>
+            <svg
+              viewBox="0 0 64 64"
+              className="h-7 w-7 shrink-0"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect
+                x="2"
+                y="2"
+                width="60"
+                height="60"
+                rx="16"
+                fill="#09090B"
+                stroke="#27272A"
+                strokeWidth="3"
+              />
+              <path
+                d="M19 18L32 45L45 18"
+                stroke="#FAFAFA"
+                strokeWidth="6.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <rect x="19" y="51" width="8.5" height="3.5" rx="1.75" fill="#3B82F6" />
+              <rect x="27.75" y="51" width="8.5" height="3.5" rx="1.75" fill="#FAFAFA" />
+              <rect x="36.5" y="51" width="8.5" height="3.5" rx="1.75" fill="#EF4444" />
+            </svg>
             <span className="text-sm font-semibold tracking-tight text-white">Vocu Français</span>
           </div>
 
