@@ -1,13 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="#09090B" stroke="#27272A" stroke-width="2.5" />
-  <path
-    d="M19 18L32 45L45 18"
-    stroke="#FAFAFA"
-    stroke-width="6.5"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
-  <rect x="19" y="51" width="8.5" height="3.5" rx="1.75" fill="#3B82F6" />
-  <rect x="27.75" y="51" width="8.5" height="3.5" rx="1.75" fill="#FAFAFA" />
-  <rect x="36.5" y="51" width="8.5" height="3.5" rx="1.75" fill="#EF4444" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bgA" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F4F4F5" />
+    </linearGradient>
+    <linearGradient id="ribbonRight" x1="128" y1="196" x2="196" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181B" />
+      <stop offset="100%" stop-color="#3F3F46" />
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="244" height="244" rx="56" fill="url(#bgA)" stroke="#E4E4E7" stroke-width="3" />
+  <rect x="164" y="34" width="16" height="6" rx="3" fill="#2563EB" />
+  <rect x="184" y="34" width="16" height="6" rx="3" fill="#E4E4E7" />
+  <rect x="204" y="34" width="16" height="6" rx="3" fill="#EF4444" />
+  <path d="M128 194 L188 68 C191 61 186 54 179 54 L164 54 C159 54 155 57 153 61 L116 144 L128 194 Z" fill="url(#ribbonRight)" />
+  <path d="M68 68 C65 61 70 54 77 54 L94 54 C99 54 103 57 105 61 L142 156 L128 194 C124 202 114 202 110 194 L68 68 Z" fill="#09090B" />
+  <path d="M111 195 L127 162 L134 178 L124 198 C120 201 114 200 111 195 Z" fill="#2563EB" />
+  <circle cx="196" cy="196" r="6" fill="#EF4444" />
 </svg>
