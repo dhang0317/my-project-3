@@ -28,36 +28,57 @@ export default function VocuApp() {
     <div className="flex min-h-screen flex-col bg-black text-zinc-100">
       <header className="sticky top-0 z-40 border-b border-zinc-900 bg-black/80 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
-          <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            title="重新整理頁面"
+            aria-label="重新整理 Vocu Français"
+            className="flex cursor-pointer items-center gap-2.5 rounded-lg px-1.5 py-1 -ml-1.5 transition hover:bg-zinc-900/80 active:scale-95"
+          >
             <svg
-              viewBox="0 0 64 64"
+              viewBox="0 0 256 256"
               className="h-7 w-7 shrink-0"
               fill="none"
               aria-hidden="true"
             >
+              <defs>
+                <linearGradient id="navBgBold" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#FFFFFF" />
+                  <stop offset="100%" stopColor="#F4F4F5" />
+                </linearGradient>
+                <linearGradient id="navBlueStroke" x1="128" y1="212" x2="206" y2="48" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#1D4ED8" />
+                  <stop offset="100%" stopColor="#3B82F6" />
+                </linearGradient>
+              </defs>
               <rect
-                x="2"
-                y="2"
-                width="60"
-                height="60"
-                rx="16"
-                fill="#09090B"
-                stroke="#27272A"
+                x="6"
+                y="6"
+                width="244"
+                height="244"
+                rx="56"
+                fill="url(#navBgBold)"
+                stroke="#E4E4E7"
                 strokeWidth="3"
               />
+              <rect x="148" y="28" width="22" height="9" rx="4.5" fill="#2563EB" />
+              <rect x="175" y="28" width="22" height="9" rx="4.5" fill="#D4D4D8" />
+              <rect x="202" y="28" width="22" height="9" rx="4.5" fill="#EF4444" />
               <path
-                d="M19 18L32 45L45 18"
-                stroke="#FAFAFA"
-                strokeWidth="6.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+                d="M128 214 L204 60 C208 51 202 42 192 42 L171 42 C165 42 159 46 157 51 L112 154 L128 214 Z"
+                fill="url(#navBlueStroke)"
               />
-              <rect x="19" y="51" width="8.5" height="3.5" rx="1.75" fill="#3B82F6" />
-              <rect x="27.75" y="51" width="8.5" height="3.5" rx="1.75" fill="#FAFAFA" />
-              <rect x="36.5" y="51" width="8.5" height="3.5" rx="1.75" fill="#EF4444" />
+              <path
+                d="M52 60 C48 51 54 42 64 42 L88 42 C94 42 100 46 102 51 L147 166 L130 214 C125 224 112 224 107 214 L52 60 Z"
+                fill="#09090B"
+              />
+              <path
+                d="M108 214 L128 172 L138 193 L125 218 C119 223 111 221 108 214 Z"
+                fill="#EF4444"
+              />
             </svg>
             <span className="text-sm font-semibold tracking-tight text-white">Vocu Français</span>
-          </div>
+          </button>
 
           <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 p-1">
             {tabs.map((t) => (
