@@ -124,8 +124,9 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
           <div>
             <div className="mb-4 flex items-center justify-between text-xs text-zinc-500">
               <span>{question.target.deckName}</span>
-              <span>
-                對 {question.target.correct} · 錯 {question.target.wrong}
+              <span className="font-mono tabular-nums">
+                對 {question.target.correct + (feedback?.isCorrect ? 1 : 0)} · 錯{' '}
+                {question.target.wrong + (feedback && !feedback.isCorrect ? 1 : 0)}
               </span>
             </div>
 
@@ -151,7 +152,14 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
                         className={`flex items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
                       >
                         <span>{opt.word}</span>
-                        {opt.ipa && <span className="font-mono text-xs opacity-70">{opt.ipa}</span>}
+                        <span className="flex items-center gap-2 text-xs">
+                          {feedback && (
+                            <span className="opacity-80">{opt.meaning}</span>
+                          )}
+                          {opt.ipa && (
+                            <span className="font-mono opacity-60">{opt.ipa}</span>
+                          )}
+                        </span>
                       </button>
                     );
                   })}
@@ -251,12 +259,34 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
                 );
                 const formatOpt = (w: string) => (omitOptionArticle ? stripFrenchArticle(w) : w);
                 const hideGenderPos = question.mode === 'gender-agreement' && !feedback;
+                const parts = clozeSentence.split('_____');
                 return (
                   <>
                     <h2 className="text-xl font-semibold leading-relaxed text-white">
-                      {clozeSentence}
+                      {parts.map((part, idx) => (
+                        <React.Fragment key={idx}>
+                          {part}
+                          {idx < parts.length - 1 &&
+                            (feedback ? (
+                              <span
+                                className={`mx-1 inline-block rounded px-1.5 py-0.5 font-semibold ${
+                                  feedback.isCorrect
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : 'bg-red-500/20 text-red-300'
+                                }`}
+                              >
+                                {formatOpt(question.target.word)}
+                              </span>
+                            ) : (
+                              <span
+                                className="mx-1.5 inline-block min-w-[4.5rem] translate-y-[2px] border-b-2 border-zinc-500"
+                                aria-label="填空處"
+                              />
+                            ))}
+                        </React.Fragment>
+                      ))}
                     </h2>
-                    <p className="mt-1 mb-5 text-xs text-zinc-400">
+                    <p className="mt-1.5 mb-5 text-xs text-zinc-400">
                       {question.target.exampleZh || question.target.meaning}
                     </p>
                     <div className="grid gap-2.5">
@@ -267,6 +297,8 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
                             style = 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
                           } else if (opt.id === selectedId) {
                             style = 'border-red-500/50 bg-red-500/15 text-red-300';
+                          } else {
+                            style = 'border-zinc-800/70 bg-zinc-900/50 text-zinc-400';
                           }
                         }
                         return (
@@ -274,12 +306,17 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
                             key={opt.id}
                             disabled={!!feedback}
                             onClick={() => handleSelectOption(opt.id)}
-                            className={`flex items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
+                            className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-left text-sm transition ${style}`}
                           >
-                            <span>{formatOpt(opt.word)}</span>
-                            {!hideGenderPos && (
-                              <span className="text-xs text-zinc-500">{opt.pos}</span>
-                            )}
+                            <span className="shrink-0">{formatOpt(opt.word)}</span>
+                            <span className="flex min-w-0 items-center gap-2 text-xs">
+                              {feedback && (
+                                <span className="truncate opacity-80">{opt.meaning}</span>
+                              )}
+                              {!hideGenderPos && (
+                                <span className="shrink-0 text-zinc-500">{opt.pos}</span>
+                              )}
+                            </span>
                           </button>
                         );
                       })}
@@ -296,11 +333,28 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
                     : 'border-red-500/40 bg-red-500/10 text-red-300'
                 }`}
               >
-                <div className="flex items-center gap-2.5">
-                  {feedback.isCorrect ? <Check className="h-4 w-4" /> : <X className="h-4 w-4" />}
-                  <div className="text-xs">
-                    <div className="font-semibold">
-                      {feedback.isCorrect ? '答對了！' : `正確答案：${feedback.correctAnswer}`}
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {feedback.isCorrect ? (
+                    <Check className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <X className="h-4 w-4 shrink-0" />
+                  )}
+                  <div className="min-w-0 text-xs">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <span>
+                        {feedback.isCorrect ? '答對了！' : `正確答案：${feedback.correctAnswer}`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          speakFrench(question.target.example || question.target.word)
+                        }
+                        className="rounded p-0.5 opacity-75 transition hover:bg-white/10 hover:opacity-100"
+                        title="朗讀完整例句"
+                        aria-label="朗讀完整例句"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                     {question.target.example && (
                       <div className="mt-0.5 opacity-80">{question.target.example}</div>
@@ -317,15 +371,17 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
               </div>
             )}
 
-            <div className="mt-4 flex justify-center">
-              <button
-                onClick={() => nextQuestion()}
-                className="inline-flex items-center gap-1.5 text-xs text-zinc-500 hover:text-zinc-300"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>跳過此題</span>
-              </button>
-            </div>
+            {!feedback && (
+              <div className="mt-4 flex justify-center">
+                <button
+                  onClick={() => nextQuestion()}
+                  className="inline-flex items-center gap-1.5 text-xs text-zinc-500 hover:text-zinc-300"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>跳過此題</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <p className="py-8 text-center text-sm text-zinc-400">目前沒有足夠的單字可出題。</p>
