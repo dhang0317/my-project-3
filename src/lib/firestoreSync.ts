@@ -39,9 +39,13 @@ export async function saveToFirestore(syncId: string, data: CloudVocuData): Prom
 
 export function subscribeToFirestore(
   syncId: string,
-  onData: (data: CloudVocuData) => void
+  onData: (data: CloudVocuData) => void,
+  onStatus?: (status: 'synced' | 'error') => void
 ): () => void {
-  if (!syncId.trim()) return () => {};
+  if (!syncId.trim()) {
+    onStatus?.('synced');
+    return () => {};
+  }
   const ref = doc(db, 'vocu_users', syncId.trim());
   return onSnapshot(
     ref,
@@ -49,9 +53,11 @@ export function subscribeToFirestore(
       if (snap.exists()) {
         onData(snap.data() as CloudVocuData);
       }
+      onStatus?.('synced');
     },
     (err) => {
       console.warn('Firestore snapshot error:', err);
+      onStatus?.('error');
     }
   );
 }

@@ -38,6 +38,7 @@ export interface Deck {
   name: string;
   description: string;
   words: VocabWord[];
+  pinned?: boolean;
   belowDivider?: boolean;
 }
 

@@ -1,17 +1,48 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { Volume2, Plus, Search, Trash2, FolderPlus, Upload, Sparkles } from 'lucide-react';
+import {
+  Volume2,
+  Plus,
+  Search,
+  FolderPlus,
+  Upload,
+  Sparkles,
+  Pin,
+  GripVertical,
+  ChevronDown,
+  ChevronUp,
+  Scissors,
+  Download,
+  Eraser,
+} from 'lucide-react';
 import { useVocu } from '@/context/VocuContext';
 import { parseVocabText } from '@/lib/vocabFileParser';
 
 export default function VocabTab() {
-  const { decks, allWords, speakFrench, addDeck, addWord, importWords, deleteWord } = useVocu();
+  const {
+    decks,
+    allWords,
+    speakFrench,
+    addDeck,
+    togglePinDeck,
+    reorderDecks,
+    splitDeck,
+    deduplicateWords,
+    exportJson,
+    addWord,
+    importWords,
+  } = useVocu();
   const [selectedDeckId, setSelectedDeckId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showAddWord, setShowAddWord] = useState(false);
   const [showAddDeck, setShowAddDeck] = useState(false);
   const [showImport, setShowImport] = useState(false);
+  const [showSplitModal, setShowSplitModal] = useState(false);
+  const [splitSize, setSplitSize] = useState(25);
+  const [decksExpanded, setDecksExpanded] = useState(false);
+  const [dragDeckId, setDragDeckId] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState('');
   const [importDeckId, setImportDeckId] = useState<string>(decks[0]?.id || 'fr-daily');
   const [importText, setImportText] = useState('');
   const [importNotice, setImportNotice] = useState('');
@@ -28,6 +59,37 @@ export default function VocabTab() {
   const [newDeckName, setNewDeckName] = useState('');
   const [newDeckDesc, setNewDeckDesc] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
+
+  const showToast = (msg: string) => {
+    setActionToast(msg);
+    setTimeout(() => setActionToast((cur) => (cur === msg ? '' : cur)), 3000);
+  };
+
+  const sortedDecks = useMemo(() => {
+    const pinned = decks.filter((d) => d.pinned);
+    const regular = decks.filter((d) => !d.pinned);
+    return [...pinned, ...regular];
+  }, [decks]);
+
+  const COLLAPSE_LIMIT = 5;
+  const visibleDecks = useMemo(() => {
+    if (decksExpanded || sortedDecks.length <= COLLAPSE_LIMIT) return sortedDecks;
+    const pinned = sortedDecks.filter((d) => d.pinned);
+    const regular = sortedDecks.filter((d) => !d.pinned);
+    const keepRegular = Math.max(2, COLLAPSE_LIMIT - pinned.length);
+    const base = [...pinned, ...regular.slice(0, keepRegular)];
+    if (selectedDeckId !== 'all' && !base.some((d) => d.id === selectedDeckId)) {
+      const sel = sortedDecks.find((d) => d.id === selectedDeckId);
+      if (sel) base.push(sel);
+    }
+    return base;
+  }, [sortedDecks, decksExpanded, selectedDeckId]);
+
+  const hiddenCount = Math.max(0, sortedDecks.length - visibleDecks.length);
+  const activeDeck = useMemo(
+    () => (selectedDeckId === 'all' ? null : decks.find((d) => d.id === selectedDeckId) ?? null),
+    [decks, selectedDeckId]
+  );
 
   const handleAiFill = async () => {
     if (!newWord.word.trim() || aiLoading) return;
@@ -123,12 +185,69 @@ export default function VocabTab() {
     reader.readAsText(file, 'utf-8');
   };
 
+  const handleDeduplicate = () => {
+    const removed = deduplicateWords(selectedDeckId);
+    if (removed > 0) {
+      showToast(`已去除 ${removed} 筆重複單字`);
+    } else {
+      showToast('目前沒有重複單字');
+    }
+  };
+
+  const handleSplitSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeDeck) return;
+    const parts = splitDeck(activeDeck.id, splitSize);
+    setShowSplitModal(false);
+    if (parts > 0) {
+      setSelectedDeckId('all');
+      showToast(`已將「${activeDeck.name}」拆分為 ${parts} 個子集`);
+    } else {
+      showToast('單字數小於等於每組上限，無需拆分');
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-lg font-semibold text-white">法文單字庫</h1>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-lg font-semibold text-white">法文單字庫</h1>
+          {actionToast && (
+            <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-0.5 text-[11px] text-zinc-200">
+              {actionToast}
+            </span>
+          )}
+        </div>
         <div className="flex flex-wrap gap-2">
           <button
+            type="button"
+            onClick={() => setShowAddDeck(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
+            title="新增單字集"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">新增單字集</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => exportJson(selectedDeckId)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
+            title="匯出目前範圍為 JSON"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">匯出 JSON</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDeduplicate}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
+            title="去除重複單字"
+          >
+            <Eraser className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">去除重複</span>
+          </button>
+          <button
+            type="button"
             onClick={() => {
               setImportDeckId(selectedDeckId !== 'all' ? selectedDeckId : decks[0]?.id || 'fr-daily');
               setImportNotice('');
@@ -140,6 +259,7 @@ export default function VocabTab() {
             <span>批次匯入</span>
           </button>
           <button
+            type="button"
             onClick={() => setShowAddWord(true)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-medium text-black hover:bg-zinc-200"
           >
@@ -149,30 +269,109 @@ export default function VocabTab() {
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        <button
-          onClick={() => setSelectedDeckId('all')}
-          className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
-            selectedDeckId === 'all'
-              ? 'border-white bg-white text-black'
-              : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
-          }`}
-        >
-          全部 ({allWords.length})
-        </button>
-        {decks.map((d) => (
+      {/* Deck pills with pin, drag-and-drop reorder, collapse, and split */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            key={d.id}
-            onClick={() => setSelectedDeckId(d.id)}
+            type="button"
+            onClick={() => setSelectedDeckId('all')}
             className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
-              selectedDeckId === d.id
+              selectedDeckId === 'all'
                 ? 'border-white bg-white text-black'
                 : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
             }`}
           >
-            {d.name} ({d.words.length})
+            全部 ({allWords.length})
           </button>
-        ))}
+          {visibleDecks.map((d) => {
+            const isSelected = selectedDeckId === d.id;
+            return (
+              <div
+                key={d.id}
+                draggable
+                onDragStart={() => setDragDeckId(d.id)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (dragDeckId && dragDeckId !== d.id) {
+                    reorderDecks(dragDeckId, d.id);
+                  }
+                  setDragDeckId(null);
+                }}
+                onDragEnd={() => setDragDeckId(null)}
+                className={`group inline-flex items-center gap-1 rounded-full border py-1 pl-2 pr-2.5 text-xs font-medium transition ${
+                  isSelected
+                    ? 'border-white bg-white text-black'
+                    : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-white'
+                } ${dragDeckId === d.id ? 'opacity-50' : ''}`}
+                title="可拖曳調整單字集順序"
+              >
+                <GripVertical
+                  className={`h-3 w-3 shrink-0 cursor-grab ${
+                    isSelected ? 'text-zinc-500' : 'text-zinc-600'
+                  }`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setSelectedDeckId(d.id)}
+                  className="cursor-pointer"
+                >
+                  {d.name} ({d.words.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    togglePinDeck(d.id);
+                  }}
+                  title={d.pinned ? '取消置頂' : '置頂單字集'}
+                  className={`ml-0.5 rounded-full p-0.5 transition ${
+                    d.pinned
+                      ? isSelected
+                        ? 'text-blue-600'
+                        : 'text-blue-400'
+                      : isSelected
+                        ? 'text-zinc-400 opacity-60 hover:opacity-100'
+                        : 'text-zinc-600 opacity-0 group-hover:opacity-100 hover:text-zinc-300'
+                  }`}
+                >
+                  <Pin className="h-3 w-3" />
+                </button>
+              </div>
+            );
+          })}
+
+          {(hiddenCount > 0 || (decksExpanded && sortedDecks.length > COLLAPSE_LIMIT)) && (
+            <button
+              type="button"
+              onClick={() => setDecksExpanded((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-full border border-dashed border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-600 hover:text-zinc-200"
+            >
+              {decksExpanded ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  <span>收合單字集</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>展開更多 (+{hiddenCount})</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {activeDeck && activeDeck.words.length > 5 && (
+            <button
+              type="button"
+              onClick={() => setShowSplitModal(true)}
+              className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-600 hover:text-white"
+              title="將目前單字集拆分為多個小單字集"
+            >
+              <Scissors className="h-3 w-3" />
+              <span>子集拆分</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="relative">
@@ -192,26 +391,31 @@ export default function VocabTab() {
             key={item.id}
             className="flex flex-col justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-4 transition hover:border-zinc-700"
           >
-            <div>
+            <div className="min-w-0">
               <div className="flex items-start justify-between gap-2">
-                <div className="flex flex-wrap items-baseline gap-2">
-                  <span className="text-base font-semibold text-white">{item.word}</span>
-                  {item.ipa && <span className="font-mono text-xs text-zinc-500">{item.ipa}</span>}
-                  <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-400">
-                    {item.pos}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => speakFrench(item.word)}
-                    className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-white"
-                    title="法語發音"
-                  >
-                    <Volume2 className="h-4 w-4" />
-                  </button>
-                </div>
+                <h2 className="min-w-0 break-words text-base font-semibold leading-snug text-white">
+                  {item.word}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => speakFrench(item.word)}
+                  className="shrink-0 rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-white"
+                  title="法語發音"
+                >
+                  <Volume2 className="h-4 w-4" />
+                </button>
               </div>
-              <p className="mt-2 text-sm text-zinc-200">{item.meaning}</p>
+              <div className="mt-1.5 flex min-h-[22px] items-center gap-2">
+                <span className="shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-400">
+                  {item.pos}
+                </span>
+                {item.ipa && (
+                  <span className="truncate font-mono text-xs text-zinc-500" title={item.ipa}>
+                    {item.ipa}
+                  </span>
+                )}
+              </div>
+              <p className="mt-2.5 text-sm text-zinc-200">{item.meaning}</p>
               {item.example && (
                 <div
                   onClick={() => speakFrench(item.example!)}
@@ -223,14 +427,63 @@ export default function VocabTab() {
               )}
             </div>
             <div className="flex items-center justify-between border-t border-zinc-900 pt-2 text-[11px] text-zinc-500">
-              <span>{item.deckName}</span>
-              <span>
+              <span className="truncate">{item.deckName}</span>
+              <span className="shrink-0">
                 對 {item.correct} / 錯 {item.wrong}
               </span>
             </div>
           </article>
         ))}
       </div>
+
+      {showSplitModal && activeDeck && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setShowSplitModal(false)}
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSplitSubmit}
+            className="w-full max-w-sm space-y-4 rounded-2xl border border-zinc-700 bg-zinc-950 p-6"
+          >
+            <div>
+              <h2 className="text-base font-semibold text-white">拆分單字集</h2>
+              <p className="mt-1 text-xs text-zinc-400">
+                將「{activeDeck.name}」（共 {activeDeck.words.length} 個單字）依固定數量拆分為多個子集。
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs text-zinc-400">每個子集單字上限</label>
+              <input
+                type="number"
+                min={5}
+                max={Math.max(5, activeDeck.words.length - 1)}
+                value={splitSize}
+                onChange={(e) => setSplitSize(Number(e.target.value) || 20)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white focus:border-zinc-600 focus:outline-none"
+              />
+              <p className="text-[11px] text-zinc-500">
+                預計拆分為 {Math.ceil(activeDeck.words.length / Math.max(5, splitSize))} 個子集
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSplitModal(false)}
+                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-white px-3.5 py-1.5 text-xs font-medium text-black hover:bg-zinc-200"
+              >
+                確認拆分
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {showAddWord && (
         <div

@@ -11,15 +11,23 @@ const PROFILE_KEY = 'vocu_fr_profile_v2';
 const QUESTIONS_KEY = 'vocu_fr_questions_v1';
 const SYNC_ID_KEY = 'vocu_fr_sync_id_v1';
 
+export type CloudStatus = 'loading' | 'synced' | 'saving' | 'error';
+
 interface VocuContextValue {
   decks: Deck[];
   history: QuizHistoryItem[];
   profile: UserProfile;
   customQuestions: CustomQuestion[];
   syncId: string;
+  cloudStatus: CloudStatus;
   allWords: (VocabWord & { deckId: string; deckName: string })[];
   speakFrench: (text: string) => void;
   addDeck: (name: string, description: string) => void;
+  togglePinDeck: (deckId: string) => void;
+  reorderDecks: (fromId: string, toId: string) => void;
+  splitDeck: (deckId: string, chunkSize: number) => number;
+  deduplicateWords: (deckId?: string) => number;
+  exportJson: (deckId?: string) => void;
   addWord: (deckId: string, word: Omit<VocabWord, 'id' | 'correct' | 'wrong' | 'lastReviewed'>) => void;
   importWords: (deckId: string, words: Omit<VocabWord, 'id' | 'correct' | 'wrong' | 'lastReviewed'>[]) => void;
   deleteWord: (deckId: string, wordId: string) => void;
@@ -42,6 +50,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<UserProfile>({ name: '法文學習者', dailyGoal: 20 });
   const [customQuestions, setCustomQuestions] = useState<CustomQuestion[]>([]);
   const [syncId, setSyncId] = useState<string>('default-fr-user');
+  const [cloudStatus, setCloudStatus] = useState<CloudStatus>('loading');
   const [hydrated, setHydrated] = useState(false);
 
   const latestRef = useRef({ decks, history, profile, customQuestions, syncId });
@@ -56,12 +65,15 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     const cur = latestRef.current;
     const id = cur.syncId.trim();
     if (!id) return;
+    setCloudStatus('saving');
     void saveToFirestore(id, {
       decks: patch.decks ?? cur.decks,
       history: patch.history ?? cur.history,
       profile: patch.profile ?? cur.profile,
       customQuestions: patch.customQuestions ?? cur.customQuestions,
       updatedAt: Date.now(),
+    }).then((ok) => {
+      setCloudStatus(ok ? 'synced' : 'error');
     });
   };
 
@@ -85,12 +97,19 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!hydrated) return;
-    const unsubscribe = subscribeToFirestore(syncId, (cloud) => {
-      if (Array.isArray(cloud.decks)) setDecks(cloud.decks);
-      if (Array.isArray(cloud.history)) setHistory(cloud.history);
-      if (cloud.profile) setProfile(cloud.profile);
-      if (Array.isArray(cloud.customQuestions)) setCustomQuestions(cloud.customQuestions);
-    });
+    setCloudStatus('loading');
+    const unsubscribe = subscribeToFirestore(
+      syncId,
+      (cloud) => {
+        if (Array.isArray(cloud.decks)) setDecks(cloud.decks);
+        if (Array.isArray(cloud.history)) setHistory(cloud.history);
+        if (cloud.profile) setProfile(cloud.profile);
+        if (Array.isArray(cloud.customQuestions)) setCustomQuestions(cloud.customQuestions);
+      },
+      (status) => {
+        setCloudStatus(status);
+      }
+    );
     return () => unsubscribe();
   }, [hydrated, syncId]);
 
@@ -154,6 +173,116 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     const nextDecks = [...latestRef.current.decks, newDeck];
     setDecks(nextDecks);
     persistToCloud({ decks: nextDecks });
+  };
+
+  const togglePinDeck = (deckId: string) => {
+    const nextDecks = latestRef.current.decks.map((d) =>
+      d.id === deckId ? { ...d, pinned: !d.pinned } : d
+    );
+    setDecks(nextDecks);
+    persistToCloud({ decks: nextDecks });
+  };
+
+  const reorderDecks = (fromId: string, toId: string) => {
+    if (fromId === toId) return;
+    const list = [...latestRef.current.decks];
+    const fromIdx = list.findIndex((d) => d.id === fromId);
+    const toIdx = list.findIndex((d) => d.id === toId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, moved);
+    setDecks(list);
+    persistToCloud({ decks: list });
+  };
+
+  const splitDeck = (deckId: string, chunkSize: number): number => {
+    const size = Math.max(5, Math.floor(chunkSize));
+    const list = [...latestRef.current.decks];
+    const idx = list.findIndex((d) => d.id === deckId);
+    if (idx === -1) return 0;
+    const target = list[idx];
+    if (target.words.length <= size) return 0;
+
+    const totalParts = Math.ceil(target.words.length / size);
+    const now = Date.now();
+    const subDecks: Deck[] = [];
+    for (let i = 0; i < totalParts; i++) {
+      const slice = target.words.slice(i * size, (i + 1) * size);
+      subDecks.push({
+        id: `${target.id}-p${i + 1}-${now}`,
+        name: `${target.name} (${i + 1}/${totalParts})`,
+        description: target.description,
+        words: slice,
+        pinned: target.pinned,
+      });
+    }
+    list.splice(idx, 1, ...subDecks);
+    setDecks(list);
+    persistToCloud({ decks: list });
+    return subDecks.length;
+  };
+
+  const deduplicateWords = (deckId?: string): number => {
+    let removed = 0;
+    const dedupeList = (words: VocabWord[]) => {
+      const map = new Map<string, VocabWord>();
+      for (const w of words) {
+        const key = w.word.trim().toLowerCase();
+        if (!key) continue;
+        const existing = map.get(key);
+        if (!existing) {
+          map.set(key, w);
+        } else {
+          removed++;
+          const existingScore = existing.correct + existing.wrong;
+          const currentScore = w.correct + w.wrong;
+          if (currentScore > existingScore) {
+            map.set(key, w);
+          }
+        }
+      }
+      return Array.from(map.values());
+    };
+
+    const nextDecks = latestRef.current.decks.map((d) => {
+      if (deckId && deckId !== 'all' && d.id !== deckId) return d;
+      return { ...d, words: dedupeList(d.words) };
+    });
+
+    if (removed > 0) {
+      setDecks(nextDecks);
+      persistToCloud({ decks: nextDecks });
+    }
+    return removed;
+  };
+
+  const exportJson = (deckId?: string) => {
+    if (typeof window === 'undefined') return;
+    const cur = latestRef.current;
+    let payload: unknown;
+    let filename: string;
+    if (deckId && deckId !== 'all') {
+      const deck = cur.decks.find((d) => d.id === deckId);
+      if (!deck) return;
+      payload = deck.words;
+      filename = `vocu-fr-${deck.name.replace(/\s+/g, '_')}.json`;
+    } else {
+      payload = {
+        exportedAt: new Date().toISOString(),
+        decks: cur.decks,
+        customQuestions: cur.customQuestions,
+      };
+      filename = `vocu-fr-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const addWord = (
@@ -337,9 +466,15 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         profile,
         customQuestions,
         syncId,
+        cloudStatus,
         allWords,
         speakFrench,
         addDeck,
+        togglePinDeck,
+        reorderDecks,
+        splitDeck,
+        deduplicateWords,
+        exportJson,
         addWord,
         importWords,
         deleteWord,

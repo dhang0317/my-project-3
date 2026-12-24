@@ -90,7 +90,7 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
                 setMode(m);
                 nextQuestion(m);
               }}
-              className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200"
+              className="cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900 py-1 pl-2.5 pr-8 text-xs text-zinc-200 transition hover:border-zinc-700 focus:border-zinc-600 focus:outline-none"
             >
               <option value="zh-to-fr">看中選法</option>
               <option value="fr-to-zh">看法選中</option>
