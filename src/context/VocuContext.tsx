@@ -24,6 +24,7 @@ interface VocuContextValue {
   speakFrench: (text: string) => void;
   addDeck: (name: string, description: string) => void;
   togglePinDeck: (deckId: string) => void;
+  toggleArchiveDeck: (deckId: string) => void;
   reorderDecks: (fromId: string, toId: string) => void;
   splitDeck: (deckId: string, chunkSize: number) => number;
   deduplicateWords: (deckId?: string) => number;
@@ -178,6 +179,14 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   const togglePinDeck = (deckId: string) => {
     const nextDecks = latestRef.current.decks.map((d) =>
       d.id === deckId ? { ...d, pinned: !d.pinned } : d
+    );
+    setDecks(nextDecks);
+    persistToCloud({ decks: nextDecks });
+  };
+
+  const toggleArchiveDeck = (deckId: string) => {
+    const nextDecks = latestRef.current.decks.map((d) =>
+      d.id === deckId ? { ...d, belowDivider: !d.belowDivider } : d
     );
     setDecks(nextDecks);
     persistToCloud({ decks: nextDecks });
@@ -471,6 +480,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         speakFrench,
         addDeck,
         togglePinDeck,
+        toggleArchiveDeck,
         reorderDecks,
         splitDeck,
         deduplicateWords,

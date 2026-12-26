@@ -14,6 +14,14 @@ interface QuizModalProps {
   onClose: () => void;
 }
 
+interface SessionMistake {
+  id: string;
+  word: string;
+  meaning: string;
+  yourAnswer: string;
+  correctAnswer: string;
+}
+
 export default function QuizModal({ initialMode, deckId = 'all', onClose }: QuizModalProps) {
   const { allWords, profile, updateProfile, speakFrench, recordQuizResult } = useVocu();
   const [mode, setMode] = useState<QuizMode>(initialMode);
@@ -24,7 +32,9 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
     null
   );
   const [recentIds, setRecentIds] = useState<string[]>([]);
-  const [streak, setStreak] = useState(0);
+  const [sessionCorrect, setSessionCorrect] = useState(0);
+  const [mistakes, setMistakes] = useState<SessionMistake[]>([]);
+  const [showMistakes, setShowMistakes] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const pool = deckId === 'all' ? allWords : allWords.filter((w) => w.deckId === deckId);
@@ -50,13 +60,31 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
     if (!question || feedback) return;
     setSelectedId(optId);
     const isCorrect = optId === question.target.id;
+    const picked = question.options.find((o) => o.id === optId);
+    const correctAnswer =
+      question.mode === 'fr-to-zh' ? question.target.meaning : question.target.word;
+    const yourAnswer = picked
+      ? question.mode === 'fr-to-zh'
+        ? picked.meaning
+        : picked.word
+      : '';
+
     recordQuizResult(question.target, question.mode, isCorrect);
-    setStreak((s) => (isCorrect ? s + 1 : 0));
-    setFeedback({
-      isCorrect,
-      correctAnswer:
-        question.mode === 'fr-to-zh' ? question.target.meaning : question.target.word,
-    });
+    if (isCorrect) {
+      setSessionCorrect((c) => c + 1);
+    } else {
+      setMistakes((prev) => [
+        {
+          id: `${question.target.id}-${Date.now()}`,
+          word: question.target.word,
+          meaning: question.target.meaning,
+          yourAnswer,
+          correctAnswer,
+        },
+        ...prev,
+      ]);
+    }
+    setFeedback({ isCorrect, correctAnswer });
     if (profile.autoSpeak) {
       speakFrench(question.target.word);
     }
@@ -68,7 +96,20 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
     const isCorrect =
       typedAnswer.trim().toLowerCase() === question.target.word.trim().toLowerCase();
     recordQuizResult(question.target, question.mode, isCorrect);
-    setStreak((s) => (isCorrect ? s + 1 : 0));
+    if (isCorrect) {
+      setSessionCorrect((c) => c + 1);
+    } else {
+      setMistakes((prev) => [
+        {
+          id: `${question.target.id}-${Date.now()}`,
+          word: question.target.word,
+          meaning: question.target.meaning,
+          yourAnswer: typedAnswer.trim(),
+          correctAnswer: question.target.word,
+        },
+        ...prev,
+      ]);
+    }
     setFeedback({
       isCorrect,
       correctAnswer: question.target.word,
@@ -78,11 +119,49 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
     }
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showMistakes) {
+        if (e.key === 'Escape') setShowMistakes(false);
+        return;
+      }
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        if (e.key === 'Enter' && feedback) {
+          e.preventDefault();
+          nextQuestion();
+        }
+        return;
+      }
+      if (e.key === 'Enter' && feedback) {
+        e.preventDefault();
+        nextQuestion();
+        return;
+      }
+      if (!feedback && question && question.mode !== 'hint-fill') {
+        const idx = ['1', '2', '3', '4'].indexOf(e.key);
+        if (idx !== -1 && question.options[idx]) {
+          e.preventDefault();
+          handleSelectOption(question.options[idx].id);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/85 p-4 backdrop-blur-sm">
       <div className="w-full max-w-xl rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl">
-        <div className="mb-5 flex items-center justify-between">
-          <div className="flex items-center gap-2">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={mode}
               onChange={(e) => {
@@ -98,7 +177,27 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
               <option value="cloze">單句克漏字</option>
               <option value="gender-agreement">陰陽性強化</option>
             </select>
-            <span className="text-xs text-zinc-400">連續答對：{streak}</span>
+
+            <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[11px] tabular-nums text-emerald-300">
+              <Check className="h-3 w-3" />
+              {sessionCorrect}
+            </span>
+
+            <button
+              type="button"
+              disabled={mistakes.length === 0}
+              onClick={() => setShowMistakes((v) => !v)}
+              title={mistakes.length > 0 ? '檢視本次錯題' : '本次尚無錯題'}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] tabular-nums transition ${
+                mistakes.length > 0
+                  ? 'cursor-pointer border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-500'
+              }`}
+            >
+              <X className="h-3 w-3" />
+              {mistakes.length}
+            </button>
+
             <button
               type="button"
               onClick={() => updateProfile({ ...profile, autoSpeak: !profile.autoSpeak })}
@@ -120,7 +219,46 @@ export default function QuizModal({ initialMode, deckId = 'all', onClose }: Quiz
           </button>
         </div>
 
-        {question ? (
+        {showMistakes ? (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">本次錯題（{mistakes.length}）</h3>
+              <button
+                type="button"
+                onClick={() => setShowMistakes(false)}
+                className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:border-zinc-600"
+              >
+                返回測驗
+              </button>
+            </div>
+            <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+              {mistakes.map((m) => (
+                <div
+                  key={m.id}
+                  className="flex items-start justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 text-xs"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="font-semibold text-white">
+                      {m.word} <span className="font-normal text-zinc-400">— {m.meaning}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1">
+                      <span className="text-red-400">你的答案：{m.yourAnswer || '—'}</span>
+                      <span className="text-emerald-400">正確答案：{m.correctAnswer}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => speakFrench(m.word)}
+                    className="shrink-0 rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                    title="朗讀單字"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : question ? (
           <div>
             <div className="mb-4 flex items-center justify-between text-xs text-zinc-500">
               <span>{question.target.deckName}</span>
