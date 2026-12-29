@@ -1,42 +1,47 @@
-import type { Metadata, Viewport } from 'next';
-import { Geist, Geist_Mono } from 'next/font/google';
-import './globals.css';
-import { VocuProvider } from '@/context/VocuContext';
+import type { Metadata, Viewport } from "next";
+import { Geist, Geist_Mono } from "next/font/google";
+import "./globals.css";
+import { WakeLockManager } from "@/components/WakeLockManager";
 
 const geistSans = Geist({
-  variable: '--font-geist-sans',
-  subsets: ['latin'],
+  variable: "--font-geist-sans",
+  subsets: ["latin"],
 });
 
 const geistMono = Geist_Mono({
-  variable: '--font-geist-mono',
-  subsets: ['latin'],
+  variable: "--font-geist-mono",
+  subsets: ["latin"],
 });
 
 export const viewport: Viewport = {
-  themeColor: '#09090B',
+  themeColor: "#000000",
 };
 
 export const metadata: Metadata = {
-  title: 'Vocu Français — 個人法文單字與動態出題學習網站',
+  title: "Vocu Français",
   description:
-    '現代極簡深色模式法文單字學習 Web App：單字集管理、作答記錄驅動的動態防重複出題、首尾字母提示填空、單句克漏字與看中選法／看法選中。',
-  manifest: '/manifest.json',
+    "現代極簡深色模式法文單字學習 Web App：單字集管理、作答記錄驅動的動態防重複出題、文意選填、首尾字母提示填空、單句克漏字與看中選法／看法選中、MCP AI 助理題庫串接。",
+  manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
-    statusBarStyle: 'black-translucent',
-    title: 'Vocu Français',
+    statusBarStyle: "black-translucent",
+    title: "Vocu Français",
   },
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
   return (
     <html
       lang="zh-Hant"
-      className={`dark h-full antialiased ${geistSans.variable} ${geistMono.variable}`}
+      className={`${geistSans.variable} ${geistMono.variable} dark h-full antialiased`}
     >
-      <body className="min-h-full bg-black font-sans text-zinc-100">
-        <VocuProvider>{children}</VocuProvider>
+      <body className="min-h-full flex flex-col bg-[#000000] text-zinc-100 overscroll-none">
+        <WakeLockManager />
+        {children}
       </body>
     </html>
   );

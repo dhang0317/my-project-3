@@ -1,691 +1,955 @@
+import { parseVocabText, extractTextFromPdfFile } from '@/lib/vocabFileParser';
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
-  Volume2,
   Plus,
-  Search,
-  FolderPlus,
+  Filter,
+  ArrowLeft,
+  Pencil,
+  Trash2,
   Upload,
   Sparkles,
-  Pin,
-  GripVertical,
-  ChevronDown,
-  ChevronUp,
-  Scissors,
-  Download,
-  Eraser,
+  Play,
+  X,
+  Check,
+  BookOpen,
+  FileText,
+  Search,
 } from 'lucide-react';
 import { useVocu } from '@/context/VocuContext';
-import { parseVocabText } from '@/lib/vocabFileParser';
+import { SetIconKey, WordItem, WordSet } from '@/types/vocu';
+import { TAG_COLORS, SET_ICONS } from '@/lib/seedData';
+import { SetIcon, WeightStatusBadge } from './SetIcon';
+import { analyzeWordPriority } from '@/lib/quizEngine';
+import { generateLetterHintMask } from '@/lib/masking';
 
-export default function VocabTab() {
+export function VocabTab() {
   const {
-    decks,
-    allWords,
-    speakFrench,
-    addDeck,
-    togglePinDeck,
-    reorderDecks,
-    splitDeck,
-    deduplicateWords,
-    exportJson,
+    wordSets,
+    words,
+    practiceLogs,
+    quizBank,
+    settings,
+    addWordSet,
+    updateWordSet,
+    deleteWordSet,
     addWord,
-    importWords,
+    updateWord,
+    deleteWord,
+    batchImportWords,
+    startQuiz,
   } = useVocu();
-  const [selectedDeckId, setSelectedDeckId] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [showAddWord, setShowAddWord] = useState(false);
-  const [showAddDeck, setShowAddDeck] = useState(false);
-  const [showImport, setShowImport] = useState(false);
-  const [showSplitModal, setShowSplitModal] = useState(false);
-  const [splitSize, setSplitSize] = useState(25);
-  const [decksExpanded, setDecksExpanded] = useState(false);
-  const [dragDeckId, setDragDeckId] = useState<string | null>(null);
-  const [actionToast, setActionToast] = useState('');
-  const [importDeckId, setImportDeckId] = useState<string>(decks[0]?.id || 'fr-daily');
-  const [importText, setImportText] = useState('');
-  const [importNotice, setImportNotice] = useState('');
 
-  const [newWord, setNewWord] = useState({
-    deckId: decks[0]?.id || 'fr-daily',
-    word: '',
-    ipa: '',
-    pos: 'n.m.',
-    meaning: '',
-    example: '',
-    exampleZh: '',
-  });
-  const [newDeckName, setNewDeckName] = useState('');
-  const [newDeckDesc, setNewDeckDesc] = useState('');
-  const [aiLoading, setAiLoading] = useState(false);
+  const [selectedSetId, setSelectedSetId] = useState<string | null>(null);
+  const [colorFilter, setColorFilter] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
 
-  const showToast = (msg: string) => {
-    setActionToast(msg);
-    setTimeout(() => setActionToast((cur) => (cur === msg ? '' : cur)), 3000);
-  };
+  // 新增/編輯單字集 Modal 狀態
+  const [isSetModalOpen, setIsSetModalOpen] = useState(false);
+  const [editingSet, setEditingSet] = useState<WordSet | null>(null);
+  const [setFormTitle, setSetFormTitle] = useState('');
+  const [setFormColor, setSetFormColor] = useState<string>(TAG_COLORS[0].hex);
+  const [setFormIcon, setSetFormIcon] = useState<SetIconKey>('book');
 
-  const sortedDecks = useMemo(() => {
-    const pinned = decks.filter((d) => d.pinned);
-    const regular = decks.filter((d) => !d.pinned);
-    return [...pinned, ...regular];
-  }, [decks]);
+  // 單字集內頁的子頁籤 ('words' | 'quizzes')
+  const [detailSubTab, setDetailSubTab] = useState<'words' | 'quizzes'>('words');
+  const [visibleWordCount, setVisibleWordCount] = useState(30);
+  const [visibleQuizCount, setVisibleQuizCount] = useState(30);
 
-  const COLLAPSE_LIMIT = 5;
-  const visibleDecks = useMemo(() => {
-    if (decksExpanded || sortedDecks.length <= COLLAPSE_LIMIT) return sortedDecks;
-    const pinned = sortedDecks.filter((d) => d.pinned);
-    const regular = sortedDecks.filter((d) => !d.pinned);
-    const keepRegular = Math.max(2, COLLAPSE_LIMIT - pinned.length);
-    const base = [...pinned, ...regular.slice(0, keepRegular)];
-    if (selectedDeckId !== 'all' && !base.some((d) => d.id === selectedDeckId)) {
-      const sel = sortedDecks.find((d) => d.id === selectedDeckId);
-      if (sel) base.push(sel);
-    }
-    return base;
-  }, [sortedDecks, decksExpanded, selectedDeckId]);
+  // 新增/編輯單字表單狀態
+  const [isWordFormOpen, setIsWordFormOpen] = useState(false);
+  const [editingWord, setEditingWord] = useState<WordItem | null>(null);
+  const [wordTerm, setWordTerm] = useState('');
+  const [wordPos, setWordPos] = useState('n.');
+  const [wordDef, setWordDef] = useState('');
 
-  const hiddenCount = Math.max(0, sortedDecks.length - visibleDecks.length);
-  const activeDeck = useMemo(
-    () => (selectedDeckId === 'all' ? null : decks.find((d) => d.id === selectedDeckId) ?? null),
-    [decks, selectedDeckId]
+  // 批次匯入單字 Modal 狀態
+  const [isBatchModalOpen, setIsBatchModalOpen] = useState(false);
+  const [batchText, setBatchText] = useState('');
+  const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
+
+  const selectedSet = useMemo(
+    () => wordSets.find((s) => s.id === selectedSetId) || null,
+    [wordSets, selectedSetId]
   );
 
-  const handleAiFill = async () => {
-    if (!newWord.word.trim() || aiLoading) return;
-    setAiLoading(true);
-    try {
-      const savedKey = localStorage.getItem('vocu_fr_gemini_key') || '';
-      const res = await fetch('/api/gemini', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          word: newWord.word.trim(),
-          meaning: newWord.meaning.trim(),
-          apiKey: savedKey,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok && !data.error) {
-        setNewWord((prev) => ({
-          ...prev,
-          ipa: data.ipa || prev.ipa,
-          pos: data.pos || prev.pos,
-          meaning: data.meaning || prev.meaning,
-          example: data.example || prev.example,
-          exampleZh: data.exampleZh || prev.exampleZh,
-        }));
+  const filteredSets = useMemo(() => {
+    return wordSets.filter((s) => {
+      if (colorFilter !== 'all' && s.color !== colorFilter) return false;
+      if (
+        searchQuery.trim() &&
+        !s.title.toLowerCase().includes(searchQuery.trim().toLowerCase())
+      ) {
+        return false;
       }
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
-  const filteredWords = useMemo(() => {
-    const base =
-      selectedDeckId === 'all' ? allWords : allWords.filter((w) => w.deckId === selectedDeckId);
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return base;
-    return base.filter(
-      (w) =>
-        w.word.toLowerCase().includes(q) ||
-        w.meaning.toLowerCase().includes(q) ||
-        (w.example && w.example.toLowerCase().includes(q))
-    );
-  }, [allWords, selectedDeckId, searchQuery]);
-
-  const handleAddWord = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newWord.word.trim() || !newWord.meaning.trim()) return;
-    addWord(newWord.deckId, {
-      word: newWord.word.trim(),
-      ipa: newWord.ipa.trim(),
-      pos: newWord.pos.trim() || 'n.',
-      meaning: newWord.meaning.trim(),
-      example: newWord.example.trim(),
-      exampleZh: newWord.exampleZh.trim(),
+      return true;
     });
-    setNewWord((p) => ({ ...p, word: '', ipa: '', meaning: '', example: '', exampleZh: '' }));
-    setShowAddWord(false);
+  }, [wordSets, colorFilter, searchQuery]);
+
+  const openCreateSetModal = () => {
+    setEditingSet(null);
+    setSetFormTitle('');
+    setSetFormColor(TAG_COLORS[0].hex);
+    setSetFormIcon('book');
+    setIsSetModalOpen(true);
   };
 
-  const handleAddDeck = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newDeckName.trim()) return;
-    addDeck(newDeckName, newDeckDesc);
-    setNewDeckName('');
-    setNewDeckDesc('');
-    setShowAddDeck(false);
+  const openEditSetModal = (set: WordSet, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    setEditingSet(set);
+    setSetFormTitle(set.title);
+    setSetFormColor(set.color);
+    setSetFormIcon(set.icon);
+    setIsSetModalOpen(true);
   };
 
-  const handleImport = (e: React.FormEvent) => {
+  const handleSaveSet = (e: React.FormEvent) => {
     e.preventDefault();
-    const parsed = parseVocabText(importText);
-    if (parsed.length === 0) {
-      setImportNotice('無法解析任何單字，請確認格式為 JSON 或「法文, 中文, 詞性」。');
-      return;
+    if (!setFormTitle.trim()) return;
+    if (editingSet) {
+      updateWordSet(editingSet.id, {
+        title: setFormTitle,
+        color: setFormColor,
+        icon: setFormIcon,
+      });
+    } else {
+      addWordSet({
+        title: setFormTitle,
+        color: setFormColor,
+        icon: setFormIcon,
+      });
     }
-    const targetDeck = importDeckId || decks[0]?.id || 'fr-daily';
-    importWords(targetDeck, parsed);
-    setImportText('');
-    setImportNotice('');
-    setShowImport(false);
+    setIsSetModalOpen(false);
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const openCreateWordForm = () => {
+    setEditingWord(null);
+    setWordTerm('');
+    setWordPos('n.');
+    setWordDef('');
+    setIsWordFormOpen(true);
+  };
+
+  const openEditWordForm = (word: WordItem) => {
+    setEditingWord(word);
+    setWordTerm(word.term);
+    setWordPos(word.pos);
+    setWordDef(word.definition);
+    setIsWordFormOpen(true);
+  };
+
+  const handleSaveWord = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSet || !wordTerm.trim() || !wordDef.trim()) return;
+    if (editingWord) {
+      updateWord(editingWord.id, {
+        term: wordTerm,
+        pos: wordPos,
+        definition: wordDef,
+      });
+    } else {
+      addWord({
+        setId: selectedSet.id,
+        term: wordTerm,
+        pos: wordPos,
+        definition: wordDef,
+      });
+    }
+    setIsWordFormOpen(false);
+    setEditingWord(null);
+    setWordTerm('');
+    setWordDef('');
+  };
+
+  const handleBatchImport = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSet || !batchText.trim()) return;
+    // 支援每行格式：`term | pos | definition` 或 `term, pos, definition` 或 `term - definition`
+    const lines = batchText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const parsedItems = parseVocabText(batchText);
+
+    const count = batchImportWords(selectedSet.id, parsedItems);
+    if (count > 0) {
+      setBatchFeedback(`成功匯入 ${count} 筆單字／片語！`);
+      setBatchText('');
+      setTimeout(() => {
+        setBatchFeedback(null);
+        setIsBatchModalOpen(false);
+      }, 1100);
+    } else {
+      setBatchFeedback('無法辨識出「法文單字 + 中文釋義」，請確認內容格式。');
+    }
+  };
+
+  const handleVocabFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImportText(reader.result);
-        setImportNotice('');
+    setBatchFeedback(`正在解析 ${file.name}...`);
+    try {
+      const isPdf = file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
+      const extractedText = isPdf ? await extractTextFromPdfFile(file) : await file.text();
+      const preview = parseVocabText(extractedText);
+      setBatchText(extractedText);
+      if (preview.length > 0) {
+        setBatchFeedback(`已從 ${file.name} 辨識出 ${preview.length} 筆單字／片語，請確認後點擊「確認匯入」。`);
+      } else {
+        setBatchFeedback(`已讀取 ${file.name}，但未自動偵測到單字格式，可手動微調後匯入。`);
       }
-    };
-    reader.readAsText(file, 'utf-8');
-  };
-
-  const handleDeduplicate = () => {
-    const removed = deduplicateWords(selectedDeckId);
-    if (removed > 0) {
-      showToast(`已去除 ${removed} 筆重複單字`);
-    } else {
-      showToast('目前沒有重複單字');
+    } catch (err) {
+      setBatchFeedback(`檔案解析失敗：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  const handleSplitSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeDeck) return;
-    const parts = splitDeck(activeDeck.id, splitSize);
-    setShowSplitModal(false);
-    if (parts > 0) {
-      setSelectedDeckId('all');
-      showToast(`已將「${activeDeck.name}」拆分為 ${parts} 個子集`);
-    } else {
-      showToast('單字數小於等於每組上限，無需拆分');
-    }
-  };
+  // ==========================================
+  // 單字集內頁 (Detail View)
+  // ==========================================
+  if (selectedSet) {
+    const setWords = words.filter((w) => w.setId === selectedSet.id);
+    const setQuizzes = quizBank.filter((q) => q.setId === selectedSet.id);
 
-  return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <h1 className="text-lg font-semibold text-white">法文單字庫</h1>
-          {actionToast && (
-            <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-0.5 text-[11px] text-zinc-200">
-              {actionToast}
-            </span>
-          )}
-        </div>
-        <div className="flex flex-wrap gap-2">
+    return (
+      <div className="space-y-6 pb-24">
+        {/* Top Back Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <button
-            type="button"
-            onClick={() => setShowAddDeck(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
-            title="新增單字集"
+            onClick={() => setSelectedSetId(null)}
+            className="inline-flex items-center gap-2 text-sm text-zinc-400 hover:text-white transition cursor-pointer"
           >
-            <FolderPlus className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">新增單字集</span>
+            <ArrowLeft className="w-4 h-4" />
+            <span>返回我的單字集列表</span>
           </button>
-          <button
-            type="button"
-            onClick={() => exportJson(selectedDeckId)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
-            title="匯出目前範圍為 JSON"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">匯出 JSON</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleDeduplicate}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
-            title="去除重複單字"
-          >
-            <Eraser className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">去除重複</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setImportDeckId(selectedDeckId !== 'all' ? selectedDeckId : decks[0]?.id || 'fr-daily');
-              setImportNotice('');
-              setShowImport(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span>批次匯入</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowAddWord(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-medium text-black hover:bg-zinc-200"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>新增單字</span>
-          </button>
-        </div>
-      </div>
 
-      {/* Deck pills with pin, drag-and-drop reorder, collapse, and split */}
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSelectedDeckId('all')}
-            className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
-              selectedDeckId === 'all'
-                ? 'border-white bg-white text-black'
-                : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
-            }`}
-          >
-            全部 ({allWords.length})
-          </button>
-          {visibleDecks.map((d) => {
-            const isSelected = selectedDeckId === d.id;
-            return (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => openEditSetModal(selectedSet)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#000000] hover:bg-white/10 border border-white/10 text-xs text-zinc-300 transition cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>編輯單字集</span>
+            </button>
+            <button
+              onClick={() => {
+                deleteWordSet(selectedSet.id);
+                setSelectedSetId(null);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#000000] hover:bg-white/10 border border-white/10 hover:border-[#EF4444]/40 text-xs text-zinc-400 hover:text-[#EF4444] transition cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>刪除</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Set Header Card */}
+        <div className="bg-[#000000] border border-white/10 rounded-2xl p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
               <div
-                key={d.id}
-                draggable
-                onDragStart={() => setDragDeckId(d.id)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={() => {
-                  if (dragDeckId && dragDeckId !== d.id) {
-                    reorderDecks(dragDeckId, d.id);
-                  }
-                  setDragDeckId(null);
+                className="w-14 h-14 rounded-2xl flex items-center justify-center shrink-0"
+                style={{
+                  backgroundColor: `${selectedSet.color}20`,
+                  color: selectedSet.color,
                 }}
-                onDragEnd={() => setDragDeckId(null)}
-                className={`group inline-flex items-center gap-1 rounded-full border py-1 pl-2 pr-2.5 text-xs font-medium transition ${
-                  isSelected
-                    ? 'border-white bg-white text-black'
-                    : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-white'
-                } ${dragDeckId === d.id ? 'opacity-50' : ''}`}
-                title="可拖曳調整單字集順序"
               >
-                <GripVertical
-                  className={`h-3 w-3 shrink-0 cursor-grab ${
-                    isSelected ? 'text-zinc-500' : 'text-zinc-600'
-                  }`}
-                />
-                <button
-                  type="button"
-                  onClick={() => setSelectedDeckId(d.id)}
-                  className="cursor-pointer"
-                >
-                  {d.name} ({d.words.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    togglePinDeck(d.id);
-                  }}
-                  title={d.pinned ? '取消置頂' : '置頂單字集'}
-                  className={`ml-0.5 rounded-full p-0.5 transition ${
-                    d.pinned
-                      ? isSelected
-                        ? 'text-blue-600'
-                        : 'text-blue-400'
-                      : isSelected
-                        ? 'text-zinc-400 opacity-60 hover:opacity-100'
-                        : 'text-zinc-600 opacity-0 group-hover:opacity-100 hover:text-zinc-300'
-                  }`}
-                >
-                  <Pin className="h-3 w-3" />
-                </button>
+                <SetIcon icon={selectedSet.icon} className="w-7 h-7" />
               </div>
-            );
-          })}
-
-          {(hiddenCount > 0 || (decksExpanded && sortedDecks.length > COLLAPSE_LIMIT)) && (
-            <button
-              type="button"
-              onClick={() => setDecksExpanded((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-full border border-dashed border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-600 hover:text-zinc-200"
-            >
-              {decksExpanded ? (
-                <>
-                  <ChevronUp className="h-3.5 w-3.5" />
-                  <span>收合單字集</span>
-                </>
-              ) : (
-                <>
-                  <ChevronDown className="h-3.5 w-3.5" />
-                  <span>展開更多 (+{hiddenCount})</span>
-                </>
-              )}
-            </button>
-          )}
-
-          {activeDeck && activeDeck.words.length > 5 && (
-            <button
-              type="button"
-              onClick={() => setShowSplitModal(true)}
-              className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-600 hover:text-white"
-              title="將目前單字集拆分為多個小單字集"
-            >
-              <Scissors className="h-3 w-3" />
-              <span>子集拆分</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-        <input
-          type="text"
-          placeholder="搜尋法文單字、中文解釋或例句..."
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-9 pr-3 text-sm text-white placeholder-zinc-500 focus:border-zinc-600 focus:outline-none"
-        />
-      </div>
-
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {filteredWords.map((item) => (
-          <article
-            key={item.id}
-            className="flex flex-col justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-4 transition hover:border-zinc-700"
-          >
-            <div className="min-w-0">
-              <div className="flex items-start justify-between gap-2">
-                <h2 className="min-w-0 break-words text-base font-semibold leading-snug text-white">
-                  {item.word}
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => speakFrench(item.word)}
-                  className="shrink-0 rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-white"
-                  title="法語發音"
-                >
-                  <Volume2 className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="mt-1.5 flex min-h-[22px] items-center gap-2">
-                <span className="shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-400">
-                  {item.pos}
-                </span>
-                {item.ipa && (
-                  <span className="truncate font-mono text-xs text-zinc-500" title={item.ipa}>
-                    {item.ipa}
-                  </span>
-                )}
-              </div>
-              <p className="mt-2.5 text-sm text-zinc-200">{item.meaning}</p>
-              {item.example && (
-                <div
-                  onClick={() => speakFrench(item.example!)}
-                  className="mt-2.5 cursor-pointer border-l-2 border-zinc-800 pl-2.5 text-xs text-zinc-400 hover:text-zinc-200"
-                >
-                  <p>{item.example}</p>
-                  {item.exampleZh && <p className="mt-0.5 text-zinc-500">{item.exampleZh}</p>}
+              <div>
+                <div className="flex items-center gap-2">
+                  <h1 className="text-xl sm:text-2xl font-bold text-white">{selectedSet.title}</h1>
                 </div>
-              )}
+                <p className="text-xs text-zinc-400 mt-1">
+                  共 {setWords.length} 個單字與片語 • 已生成 {setQuizzes.length} 組 AI 語境題目
+                </p>
+              </div>
             </div>
-            <div className="flex items-center justify-between border-t border-zinc-900 pt-2 text-[11px] text-zinc-500">
-              <span className="truncate">{item.deckName}</span>
-              <span className="shrink-0">
-                對 {item.correct} / 錯 {item.wrong}
-              </span>
-            </div>
-          </article>
-        ))}
-      </div>
 
-      {showSplitModal && activeDeck && (
-        <div
-          className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setShowSplitModal(false)}
-        >
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() =>
+                  startQuiz({
+                    setId: selectedSet.id,
+                    questionType: 'word_bank_cloze',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#000000] hover:bg-white/5 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5 text-zinc-300" />
+                <span>測驗文意選填</span>
+              </button>
+              <button
+                onClick={() =>
+                  startQuiz({
+                    setId: selectedSet.id,
+                    questionType: 'letter_hint_cloze',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-[#000000] text-xs font-bold transition cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 fill-[#000000]" />
+                <span>測驗文意字彙</span>
+              </button>
+              <button
+                onClick={() =>
+                  startQuiz({
+                    setId: selectedSet.id,
+                    questionType: 'multiple_choice_cloze',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#000000] hover:bg-white/5 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 text-zinc-300" />
+                <span>測驗單句克漏字</span>
+              </button>
+              <button
+                onClick={() =>
+                  startQuiz({
+                    setId: selectedSet.id,
+                    questionType: 'zh_to_en_choice',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#000000] hover:bg-white/5 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 text-zinc-300" />
+                <span>測驗看中選法</span>
+              </button>
+              <button
+                onClick={() =>
+                  startQuiz({
+                    setId: selectedSet.id,
+                    questionType: 'en_to_zh_choice',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#000000] hover:bg-white/5 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 text-zinc-300" />
+                <span>測驗看法選中</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Sub-navigation & Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-3 mt-6 pt-5 border-t border-white/10">
+            <div className="inline-flex p-1 rounded-xl bg-[#000000] border border-white/10">
+              <button
+                onClick={() => setDetailSubTab('words')}
+                className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  detailSubTab === 'words'
+                    ? 'bg-white text-[#000000]'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                單字與片語 ({setWords.length})
+              </button>
+              <button
+                onClick={() => setDetailSubTab('quizzes')}
+                className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  detailSubTab === 'quizzes'
+                    ? 'bg-white text-[#000000]'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                已生成的題目 ({setQuizzes.length})
+              </button>
+            </div>
+
+            {detailSubTab === 'words' && (
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    setBatchFeedback(null);
+                    setIsBatchModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#000000] hover:bg-white/5 border border-white/10 text-xs font-medium text-zinc-200 transition cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 text-zinc-300" />
+                  <span>批次匯入</span>
+                </button>
+                <button
+                  onClick={openCreateWordForm}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-zinc-200 text-[#000000] text-xs font-bold transition cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>新增單字 / 片語</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Inline Add/Edit Word Form */}
+        {isWordFormOpen && (
           <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleSplitSubmit}
-            className="w-full max-w-sm space-y-4 rounded-2xl border border-zinc-700 bg-zinc-950 p-6"
+            onSubmit={handleSaveWord}
+            className="bg-[#000000] border border-white/30 rounded-2xl p-5 space-y-4"
           >
-            <div>
-              <h2 className="text-base font-semibold text-white">拆分單字集</h2>
-              <p className="mt-1 text-xs text-zinc-400">
-                將「{activeDeck.name}」（共 {activeDeck.words.length} 個單字）依固定數量拆分為多個子集。
-              </p>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white">
+                {editingWord ? '編輯單字 / 片語' : '新增單字 / 片語'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsWordFormOpen(false)}
+                className="text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <div className="space-y-1.5">
-              <label className="text-xs text-zinc-400">每個子集單字上限</label>
-              <input
-                type="number"
-                min={5}
-                max={Math.max(5, activeDeck.words.length - 1)}
-                value={splitSize}
-                onChange={(e) => setSplitSize(Number(e.target.value) || 20)}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white focus:border-zinc-600 focus:outline-none"
-              />
-              <p className="text-[11px] text-zinc-500">
-                預計拆分為 {Math.ceil(activeDeck.words.length / Math.max(5, splitSize))} 個子集
-              </p>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+              <div className="sm:col-span-5">
+                <label className="block text-xs text-zinc-400 mb-1">
+                  單字或片語 (term) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="例如：mystery 或 nowhere to be found"
+                  value={wordTerm}
+                  onChange={(e) => setWordTerm(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#000000] border border-white/15 text-sm text-white focus:outline-none focus:border-white/50"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs text-zinc-400 mb-1">詞性 (pos)</label>
+                <select
+                  value={wordPos}
+                  onChange={(e) => setWordPos(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#000000] border border-white/15 text-sm text-white focus:outline-none focus:border-white/50"
+                >
+                  <option value="n.">n. 名詞</option>
+                  <option value="v.">v. 動詞</option>
+                  <option value="adj.">adj. 形容詞</option>
+                  <option value="adv.">adv. 副詞</option>
+                  <option value="phr.">phr. 片語</option>
+                  <option value="v./n.">v./n.</option>
+                </select>
+              </div>
+              <div className="sm:col-span-5">
+                <label className="block text-xs text-zinc-400 mb-1">
+                  中文釋義 (definition) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="例如：到處都找不到；不知去向"
+                  value={wordDef}
+                  onChange={(e) => setWordDef(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#000000] border border-white/15 text-sm text-white focus:outline-none focus:border-white/50"
+                />
+              </div>
             </div>
+            {wordTerm.trim() && (
+              <div className="text-xs text-zinc-400 flex items-center gap-2">
+                <span>文意字彙自動首尾字母遮罩預覽：</span>
+                <code className="px-2 py-0.5 rounded bg-[#000000] text-zinc-300 font-mono">
+                  {generateLetterHintMask(wordTerm)}
+                </code>
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setShowSplitModal(false)}
-                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
+                onClick={() => setIsWordFormOpen(false)}
+                className="px-4 py-2 rounded-xl bg-[#000000] text-xs text-zinc-300 hover:bg-white/5 cursor-pointer"
               >
                 取消
               </button>
               <button
                 type="submit"
-                className="rounded-lg bg-white px-3.5 py-1.5 text-xs font-medium text-black hover:bg-zinc-200"
+                className="px-5 py-2 rounded-xl bg-white text-[#000000] text-xs font-bold hover:brightness-105 cursor-pointer"
               >
-                確認拆分
+                儲存字詞
               </button>
             </div>
           </form>
-        </div>
-      )}
+        )}
 
-      {showAddWord && (
-        <div
-          className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setShowAddWord(false)}
-        >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleAddWord}
-            className="w-full max-w-md space-y-3 rounded-2xl border border-zinc-700 bg-zinc-950 p-6"
-          >
-            <h2 className="text-base font-semibold text-white">新增法文單字</h2>
-            <select
-              value={newWord.deckId}
-              onChange={(e) => setNewWord({ ...newWord, deckId: e.target.value })}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
+        {/* Sub-tab 1: 單字與片語列表 */}
+        {detailSubTab === 'words' ? (
+          setWords.length === 0 ? (
+            <div className="bg-[#000000] border border-white/10 rounded-2xl p-10 text-center">
+              <BookOpen className="w-10 h-10 text-zinc-500 mx-auto mb-3" />
+              <h3 className="text-base font-bold text-white mb-1">此單字集尚無單字</h3>
+              <p className="text-xs text-zinc-400 mb-5">
+                點擊上方「新增單字 / 片語」或「批次匯入」開始建立你的專屬字庫。
+              </p>
+              <button
+                onClick={openCreateWordForm}
+                className="px-5 py-2.5 rounded-xl bg-white text-[#000000] text-xs font-bold cursor-pointer"
+              >
+                + 新增第一個單字
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {setWords.slice(0, visibleWordCount).map((word) => {
+                const priority = analyzeWordPriority(
+                  word,
+                  practiceLogs,
+                  settings.cooldownThreshold
+                );
+                return (
+                  <div
+                    key={word.id}
+                    className="bg-[#000000] border border-white/10 hover:border-white/20 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="text-base font-bold text-white">{word.term}</span>
+                        <span className="text-xs font-mono px-2 py-0.5 rounded-md bg-[#000000] text-zinc-400 border border-white/5">
+                          {word.pos}
+                        </span>
+                        <WeightStatusBadge status={priority.status} />
+                        <span className="text-[11px] font-mono text-zinc-500">
+                          遮罩: {generateLetterHintMask(word.term)}
+                        </span>
+                      </div>
+                      <p className="text-sm text-zinc-300">{word.definition}</p>
+                      <p className="text-[11px] text-zinc-500">{priority.reasonText}</p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 self-end sm:self-center shrink-0">
+                      <button
+                        onClick={() => openEditWordForm(word)}
+                        className="p-2 rounded-xl bg-[#000000] hover:bg-white/10 text-zinc-400 hover:text-white border border-white/5 transition cursor-pointer"
+                        title="編輯單字"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => deleteWord(word.id)}
+                        className="p-2 rounded-xl bg-[#000000] hover:bg-white/10 text-zinc-400 hover:text-[#EF4444] border border-white/5 transition cursor-pointer"
+                        title="刪除單字"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              {setWords.length > visibleWordCount && (
+                <button
+                  onClick={() => setVisibleWordCount((c) => c + 30)}
+                  className="w-full py-3 rounded-2xl bg-[#000000] hover:bg-white/5 border border-white/10 text-xs font-semibold text-zinc-300 transition cursor-pointer"
+                >
+                  顯示更多單字（目前顯示 {visibleWordCount} / 共 {setWords.length} 個）
+                </button>
+              )}
+            </div>
+          )
+        ) : (
+          /* Sub-tab 2: 查看已生成的題目 */
+          <div className="space-y-4">
+            {setQuizzes.length === 0 ? (
+              <div className="bg-[#000000] border border-white/10 rounded-2xl p-8 text-center">
+                <Sparkles className="w-9 h-9 text-zinc-300 mx-auto mb-2" />
+                <h3 className="text-base font-bold text-white mb-1">
+                  尚無預存題目，開始測驗時將自動動態生成
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  你也可以在「我 (Profile)」頁面透過 MCP 讓 Claude 助理為此單字集批次生成新題目。
+                </p>
+              </div>
+            ) : (
+              <>
+                {setQuizzes.slice(0, visibleQuizCount).map((quiz) => {
+                  const isAnswered = practiceLogs.some(
+                    (l) => l.questionHash === quiz.questionHash
+                  );
+                  if (quiz.type === 'word_bank_cloze') {
+                    return (
+                      <div
+                        key={quiz.id}
+                        className="bg-[#000000] border border-white/10 rounded-2xl p-5 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-white/10 text-zinc-300">
+                              文意選填 (10 格短文)
+                            </span>
+                            <span className="text-sm font-bold text-white">{quiz.title}</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] font-mono text-zinc-500">
+                              {quiz.questionHash}
+                            </span>
+                            <span
+                              className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                                isAnswered
+                                  ? 'bg-zinc-800 text-zinc-400'
+                                  : 'bg-white/10 text-zinc-300'
+                              }`}
+                            >
+                              {isAnswered ? '已作答過 (防重複已標記)' : '全新未作答'}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-xs text-zinc-300 leading-relaxed line-clamp-3">
+                          {quiz.passage}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {(quiz.options || []).map((opt) => (
+                            <span
+                              key={opt.letter}
+                              className="text-[11px] px-2 py-0.5 rounded-md bg-[#000000] border border-white/10 text-zinc-300"
+                            >
+                              ({opt.letter}) {opt.term}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={quiz.id}
+                      className="bg-[#000000] border border-white/10 rounded-2xl p-5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#60A5FA]/15 text-[#60A5FA]">
+                            {quiz.type === 'letter_hint_cloze'
+                              ? '文意字彙 (首尾字母提示)'
+                              : '單句克漏字 (四選一)'}
+                          </span>
+                          <span className="text-xs font-mono text-zinc-300">
+                            {quiz.type === 'letter_hint_cloze'
+                              ? `遮罩：${generateLetterHintMask(quiz.targetTerm)}`
+                              : `答案：${quiz.correctLabel || ''}. ${quiz.targetTerm || ''}`}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono text-zinc-500">
+                            {quiz.questionHash}
+                          </span>
+                          <span
+                            className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                              isAnswered
+                                ? 'bg-zinc-800 text-zinc-400'
+                                : 'bg-white/10 text-zinc-300'
+                            }`}
+                          >
+                            {isAnswered ? '已作答過 (防重複已標記)' : '全新未作答'}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="text-sm text-zinc-200 leading-relaxed">
+                        {(quiz.sentence || '').replace(
+                          '{{BLANK}}',
+                          quiz.type === 'letter_hint_cloze'
+                            ? `[ ${generateLetterHintMask(quiz.targetTerm || '')} ]`
+                            : '________'
+                        )}
+                      </p>
+                      <p className="text-xs text-zinc-400">
+                        {quiz.type === 'letter_hint_cloze'
+                          ? `提示釋義：${quiz.chineseHint}（詞性：${quiz.pos}）`
+                          : `正確答案：${quiz.correctLabel}. ${quiz.targetTerm}`}
+                      </p>
+                    </div>
+                  );
+                })}
+                {setQuizzes.length > visibleQuizCount && (
+                  <button
+                    onClick={() => setVisibleQuizCount((c) => c + 30)}
+                    className="w-full py-3 rounded-2xl bg-[#000000] hover:bg-white/5 border border-white/10 text-xs font-semibold text-zinc-300 transition cursor-pointer"
+                  >
+                    顯示更多題目（目前顯示 {visibleQuizCount} / 共 {setQuizzes.length} 題）
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Batch Import Modal */}
+        {isBatchModalOpen && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-[#000000] border border-white/15 rounded-2xl max-w-lg w-full p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-white">批次匯入單字與片語</h3>
+                <button
+                  onClick={() => setIsBatchModalOpen(false)}
+                  className="text-zinc-400 hover:text-white"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  支援直接上傳檔案，或貼上多種格式（<code className="text-zinc-300">|</code>、逗號、Tab、編號清單、<code className="text-zinc-300">單字 (詞性) 中文</code> 等）：
+                </p>
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white cursor-pointer transition">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>選擇檔案（PDF / TXT / CSV）</span>
+                  <input
+                    type="file"
+                    accept=".pdf,.txt,.csv,.tsv,.md,application/pdf,text/plain,text/csv"
+                    onChange={handleVocabFileUpload}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+              <form onSubmit={handleBatchImport} className="space-y-4">
+                <textarea
+                  rows={6}
+                  value={batchText}
+                  onChange={(e) => setBatchText(e.target.value)}
+                  placeholder={`meticulous | adj. | 一絲不苟的；極為謹慎的\nmake ends meet | phr. | 使收支相抵；勉強維持生計\nbreakthrough | n. | 重大突破`}
+                  className="w-full p-3.5 rounded-xl bg-[#000000] border border-white/15 text-xs font-mono text-white focus:outline-none focus:border-white/50"
+                />
+                {batchFeedback && (
+                  <p className="text-xs text-zinc-300 font-medium">{batchFeedback}</p>
+                )}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBatchText(
+                        `meticulous | adj. | 一絲不苟的；極為謹慎的\nmake ends meet | phr. | 使收支相抵；勉強維持生計\nbreakthrough | n. | 重大突破`
+                      )
+                    }
+                    className="px-3 py-2 rounded-xl bg-[#000000] border border-white/10 text-xs text-zinc-300 hover:text-white cursor-pointer mr-auto"
+                  >
+                    填入範例格式
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsBatchModalOpen(false)}
+                    className="px-4 py-2 rounded-xl bg-[#000000] text-xs text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-5 py-2 rounded-xl bg-white text-[#000000] text-xs font-bold hover:brightness-105 cursor-pointer"
+                  >
+                    確認匯入
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Re-use Set Modal when editing from detail view */}
+        {isSetModalOpen && renderSetModal()}
+      </div>
+    );
+  }
+
+  // ==========================================
+  // 新增/編輯單字集 Modal Helper
+  // ==========================================
+  function renderSetModal() {
+    return (
+      <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="bg-[#000000] border border-white/15 rounded-2xl max-w-md w-full p-6 space-y-5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-lg font-bold text-white">
+              {editingSet ? '編輯單字集' : '新增單字集'}
+            </h3>
+            <button
+              onClick={() => setIsSetModalOpen(false)}
+              className="text-zinc-400 hover:text-white cursor-pointer"
             >
-              {decks.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-            <div className="flex gap-2">
-              <input
-                required
-                placeholder="法文單字 *（例：rendez-vous）"
-                value={newWord.word}
-                onChange={(e) => setNewWord({ ...newWord, word: e.target.value })}
-                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-              />
-              <button
-                type="button"
-                disabled={!newWord.word.trim() || aiLoading}
-                onClick={handleAiFill}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-500 disabled:opacity-40"
-                title="使用 Gemini AI 自動補全音標、詞性、解釋與例句"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>{aiLoading ? '生成中...' : 'AI 補全'}</span>
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                placeholder="IPA 音標"
-                value={newWord.ipa}
-                onChange={(e) => setNewWord({ ...newWord, ipa: e.target.value })}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-              />
-              <input
-                placeholder="詞性（n.m. / v.）"
-                value={newWord.pos}
-                onChange={(e) => setNewWord({ ...newWord, pos: e.target.value })}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-              />
-            </div>
-            <input
-              required
-              placeholder="中文解釋 *"
-              value={newWord.meaning}
-              onChange={(e) => setNewWord({ ...newWord, meaning: e.target.value })}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-            />
-            <input
-              placeholder="法文例句"
-              value={newWord.example}
-              onChange={(e) => setNewWord({ ...newWord, example: e.target.value })}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-            />
-            <input
-              placeholder="例句中文翻譯"
-              value={newWord.exampleZh}
-              onChange={(e) => setNewWord({ ...newWord, exampleZh: e.target.value })}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-            />
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowAddWord(false)}
-                className="rounded-lg border border-zinc-800 px-4 py-1.5 text-xs text-zinc-300"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-white px-4 py-1.5 text-xs font-medium text-black"
-              >
-                儲存
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+              <X className="w-5 h-5" />
+            </button>
+          </div>
 
-      {showAddDeck && (
-        <div
-          className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setShowAddDeck(false)}
-        >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleAddDeck}
-            className="w-full max-w-md space-y-3 rounded-2xl border border-zinc-700 bg-zinc-950 p-6"
-          >
-            <h2 className="text-base font-semibold text-white">新增單字集</h2>
-            <input
-              required
-              placeholder="單字集名稱 *"
-              value={newDeckName}
-              onChange={(e) => setNewDeckName(e.target.value)}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-            />
-            <input
-              placeholder="簡介"
-              value={newDeckDesc}
-              onChange={(e) => setNewDeckDesc(e.target.value)}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-            />
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowAddDeck(false)}
-                className="rounded-lg border border-zinc-800 px-4 py-1.5 text-xs text-zinc-300"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-white px-4 py-1.5 text-xs font-medium text-black"
-              >
-                建立
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {showImport && (
-        <div
-          className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setShowImport(false)}
-        >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleImport}
-            className="w-full max-w-lg space-y-3 rounded-2xl border border-zinc-700 bg-zinc-950 p-6"
-          >
-            <h2 className="text-base font-semibold text-white">匯入單字／題目到指定題庫</h2>
+          <form onSubmit={handleSaveSet} className="space-y-5">
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">選擇目標題庫</label>
-              <select
-                value={importDeckId}
-                onChange={(e) => setImportDeckId(e.target.value)}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white"
-              >
-                {decks.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}（目前 {d.words.length} 字）
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-zinc-400">
-                上傳檔案（.json / .csv / .txt）或直接貼上內容
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                單字集名稱 *
               </label>
               <input
-                type="file"
-                accept=".json,.csv,.txt"
-                onChange={handleFileUpload}
-                className="mb-2 block w-full text-xs text-zinc-400 file:mr-3 file:rounded-lg file:border file:border-zinc-700 file:bg-zinc-900 file:px-3 file:py-1.5 file:text-xs file:text-zinc-200 hover:file:border-zinc-500"
-              />
-              <textarea
-                rows={6}
+                type="text"
                 required
-                placeholder={
-                  '支援 JSON 陣列或每行「法文單字, 中文解釋, 詞性, 音標, 例句, 例句中譯」\n例如：\nbonjour, 你好, interj.\ncroissant, 可頌麵包, n.m.'
-                }
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 p-3 font-mono text-xs text-white"
+                placeholder="例如：TOEFL 核心高頻單字 & 片語"
+                value={setFormTitle}
+                onChange={(e) => setSetFormTitle(e.target.value)}
+                className="w-full px-4 py-2.5 rounded-xl bg-[#000000] border border-white/15 text-sm text-white focus:outline-none focus:border-white/50"
               />
             </div>
-            {importNotice && <p className="text-xs text-red-400">{importNotice}</p>}
+
+            {/* 5 種標籤輔助色選擇 */}
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-2">
+                選擇標籤顏色（5 色）
+              </label>
+              <div className="flex items-center gap-3">
+                {TAG_COLORS.map((c) => {
+                  const selected = setFormColor === c.hex;
+                  return (
+                    <button
+                      key={c.key}
+                      type="button"
+                      onClick={() => setSetFormColor(c.hex)}
+                      className={`w-10 h-10 rounded-xl flex items-center justify-center transition-transform cursor-pointer ${
+                        selected ? 'scale-110 ring-2 ring-white' : 'opacity-75 hover:opacity-100'
+                      }`}
+                      style={{ backgroundColor: c.hex }}
+                      title={c.name}
+                    >
+                      {selected && <Check className="w-4 h-4 text-[#000000] stroke-[3]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 6 種線條圖示選擇 */}
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-2">
+                選擇線條圖示（6 款）
+              </label>
+              <div className="grid grid-cols-3 gap-2.5">
+                {SET_ICONS.map((ic) => {
+                  const selected = setFormIcon === ic.key;
+                  return (
+                    <button
+                      key={ic.key}
+                      type="button"
+                      onClick={() => setSetFormIcon(ic.key)}
+                      className={`p-3 rounded-xl border flex items-center gap-2.5 text-xs font-medium transition cursor-pointer ${
+                        selected
+                          ? 'bg-[#000000] border-white text-white'
+                          : 'bg-[#000000]/60 border-white/10 text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      <SetIcon
+                        icon={ic.key}
+                        className="w-4 h-4 shrink-0"
+                        style={{ color: selected ? setFormColor : undefined }}
+                      />
+                      <span>{ic.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setShowImport(false)}
-                className="rounded-lg border border-zinc-800 px-4 py-1.5 text-xs text-zinc-300"
+                onClick={() => setIsSetModalOpen(false)}
+                className="px-4 py-2.5 rounded-xl bg-[#000000] text-xs font-medium text-zinc-400 hover:text-white cursor-pointer"
               >
                 取消
               </button>
               <button
                 type="submit"
-                className="rounded-lg bg-white px-4 py-1.5 text-xs font-medium text-black"
+                className="px-6 py-2.5 rounded-xl bg-white text-[#000000] text-xs font-bold hover:brightness-105 cursor-pointer"
               >
-                匯入到該題庫
+                {editingSet ? '儲存變更' : '建立單字集'}
               </button>
             </div>
           </form>
         </div>
+      </div>
+    );
+  }
+
+  // ==========================================
+  // 我的單字集列表 (Master View)
+  // ==========================================
+  return (
+    <div className="space-y-6 pb-24">
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <p className="text-xs font-medium uppercase tracking-wider text-zinc-300 mb-1">
+            VOCABULARY COLLECTIONS
+          </p>
+          <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">我的單字集</h1>
+          <p className="text-sm text-zinc-400 mt-1">
+            點擊任一單字集管理單字與片語、查看自動首尾字母遮罩與 AI 題庫
+          </p>
+        </div>
+
+        <button
+          id="create-wordset-btn"
+          onClick={openCreateSetModal}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-[#000000] font-bold text-xs shadow-sm transition cursor-pointer self-start sm:self-auto"
+        >
+          <Plus className="w-4 h-4 stroke-[2.5]" />
+          <span>新增單字集</span>
+        </button>
+      </header>
+
+      {/* WordSet Cards Grid */}
+      {filteredSets.length === 0 ? (
+        <div className="bg-[#000000] border border-white/10 rounded-2xl p-12 text-center">
+          <p className="text-sm text-zinc-400 mb-4">找不到符合篩選條件的單字集</p>
+          <button
+            onClick={openCreateSetModal}
+            className="px-5 py-2.5 rounded-xl bg-white text-[#000000] text-xs font-bold cursor-pointer"
+          >
+            + 新增單字集
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {filteredSets.map((set) => {
+            const setWords = words.filter((w) => w.setId === set.id);
+            const untestedCount = setWords.filter(
+              (w) =>
+                analyzeWordPriority(w, practiceLogs, settings.cooldownThreshold).status ===
+                'untested'
+            ).length;
+
+            return (
+              <div
+                key={set.id}
+                onClick={() => setSelectedSetId(set.id)}
+                className="group bg-[#000000] border border-white/10 hover:border-white/40 rounded-2xl p-5 transition-all cursor-pointer flex flex-col justify-between"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-3 mb-4">
+                    <div className="w-12 h-12 rounded-2xl bg-white/10 text-white flex items-center justify-center shrink-0">
+                      <SetIcon icon={set.icon} className="w-6 h-6" />
+                    </div>
+                    <button
+                      onClick={(e) => openEditSetModal(set, e)}
+                      className="p-2 rounded-xl bg-[#000000] opacity-80 group-hover:opacity-100 text-zinc-400 hover:text-white border border-white/5 transition"
+                      title="編輯單字集"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <h2 className="text-lg font-bold text-white group-hover:text-white transition-colors">
+                    {set.title}
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    共 <span className="text-white font-semibold">{setWords.length}</span> 個單字與片語
+                  </p>
+                </div>
+
+                <div className="mt-5 pt-4 border-t border-white/10 flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs">
+                    {untestedCount > 0 ? (
+                      <span className="px-2 py-0.5 rounded-full bg-white/10 text-zinc-300 font-medium">
+                        {untestedCount} 未測驗
+                      </span>
+                    ) : (
+                      <span className="text-zinc-500">進度良好</span>
+                    )}
+                  </div>
+                  <span className="text-xs font-semibold text-zinc-300">管理單字 →</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
+
+      {isSetModalOpen && renderSetModal()}
     </div>
   );
 }
