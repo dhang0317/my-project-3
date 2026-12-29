@@ -127,7 +127,9 @@ export async function handleQuizReadTool(
           allQuizzes = allQuizzes.filter((q) => q.setId === resolvedSetId);
         }
         const excludeBelowDivider =
-          typeof args.excludeBelowDivider === 'boolean' ? args.excludeBelowDivider : !hasSetId;
+          typeof args.excludeBelowDivider === 'boolean'
+            ? args.excludeBelowDivider
+            : !hasSetId && args.isAnswered !== true;
         let excludedBelowDividerCount = 0;
         if (excludeBelowDivider) {
           const belowIds = new Set(workspace.wordSets.filter((ws) => ws.belowDivider === true).map((ws) => ws.id));
@@ -207,7 +209,10 @@ export async function handleQuizReadTool(
 
         if (typeof args.isArchived === 'boolean') {
           allQuizzes = allQuizzes.filter((q) => archivedHashes.has(q.questionHash) === args.isArchived);
-        } else if (args.includeArchived !== true) {
+        } else if (
+          args.includeArchived === false ||
+          (args.includeArchived !== true && args.isAnswered !== true)
+        ) {
           allQuizzes = allQuizzes.filter((q) => !archivedHashes.has(q.questionHash));
         }
         if (typeof args.isAnswered === 'boolean') {
