@@ -11,7 +11,7 @@ export interface VocuWorkspaceDoc {
   updatedAt: string;
 }
 
-const WORKSPACE_COLLECTION = 'vocu_workspaces';
+const WORKSPACE_COLLECTION = 'vocu_fr_workspaces';
 const DEFAULT_DOC_ID = 'default';
 const WORD_BUCKETS_SUBCOLLECTION = 'word_buckets';
 const WORD_BUCKET_SIZE = 500;
