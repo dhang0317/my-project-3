@@ -1,3 +1,4 @@
+import { wordBelongsToSet, getWordSetIds } from '@/lib/wordMembership';
 import { parseVocabText, extractTextFromPdfFile } from '@/lib/vocabFileParser';
 'use client';
 
@@ -182,7 +183,7 @@ export function VocabTab() {
         setIsBatchModalOpen(false);
       }, 1100);
     } else {
-      setBatchFeedback('無法辨識出「法文單字 + 中文釋義」，請確認內容格式。');
+      setBatchFeedback('無法辨識出「英文單字 + 中文釋義」，請確認內容格式。');
     }
   };
 
@@ -210,7 +211,7 @@ export function VocabTab() {
   // 單字集內頁 (Detail View)
   // ==========================================
   if (selectedSet) {
-    const setWords = words.filter((w) => w.setId === selectedSet.id);
+    const setWords = words.filter((w) => wordBelongsToSet(w, selectedSet.id));
     const setQuizzes = quizBank.filter((q) => q.setId === selectedSet.id);
 
     return (
@@ -234,9 +235,13 @@ export function VocabTab() {
               <span>編輯單字集</span>
             </button>
             <button
-              onClick={() => {
-                deleteWordSet(selectedSet.id);
-                setSelectedSetId(null);
+              onClick={async () => {
+                const deleted = await deleteWordSet(selectedSet.id);
+                if (deleted) {
+                  setSelectedSetId(null);
+                } else {
+                  window.alert('刪除失敗：Firestore 題庫未能完成刪除，單字集已保留。請稍後再試。');
+                }
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#000000] hover:bg-white/10 border border-white/10 hover:border-[#EF4444]/40 text-xs text-zinc-400 hover:text-[#EF4444] transition cursor-pointer"
             >
@@ -316,7 +321,7 @@ export function VocabTab() {
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#000000] hover:bg-white/5 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 text-zinc-300" />
-                <span>測驗看中選法</span>
+                <span>測驗看中選英</span>
               </button>
               <button
                 onClick={() =>
@@ -328,7 +333,7 @@ export function VocabTab() {
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#000000] hover:bg-white/5 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 text-zinc-300" />
-                <span>測驗看法選中</span>
+                <span>測驗看英選中</span>
               </button>
             </div>
           </div>
@@ -522,7 +527,12 @@ export function VocabTab() {
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
                       <button
-                        onClick={() => deleteWord(word.id)}
+                        onClick={async () => {
+                          const deleted = await deleteWord(word.id, selectedSet.id);
+                          if (!deleted) {
+                            window.alert('刪除失敗：關聯題庫未能完成同步，單字已保留。請稍後再試。');
+                          }
+                        }}
                         className="p-2 rounded-xl bg-[#000000] hover:bg-white/10 text-zinc-400 hover:text-[#EF4444] border border-white/5 transition cursor-pointer"
                         title="刪除單字"
                       >
@@ -896,7 +906,7 @@ export function VocabTab() {
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {filteredSets.map((set) => {
-            const setWords = words.filter((w) => w.setId === set.id);
+            const setWords = words.filter((w) => wordBelongsToSet(w, set.id));
             const untestedCount = setWords.filter(
               (w) =>
                 analyzeWordPriority(w, practiceLogs, settings.cooldownThreshold).status ===

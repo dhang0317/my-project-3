@@ -1,5 +1,6 @@
 import { toTraditionalTW } from '@/lib/zhConvert';
 import { NextResponse } from 'next/server';
+import { getWordSetIds, wordBelongsToSet } from '@/lib/wordMembership';
 import {
   VocuWorkspaceDoc,
   loadMcpQuizzesFromSubcollection,
@@ -10,8 +11,8 @@ import {
 } from '@/lib/firestoreSync';
 import { computeQuestionHash } from '@/lib/masking';
 import { getSentenceComplexity } from '@/lib/quizEngine';
-import { buildTermSet, validateQuizAgainstTerms } from '@/lib/quizValidation';
-import { QuizItem } from '@/types/vocu';
+import { buildTermSet, termInSet, validateQuizAgainstTerms } from '@/lib/quizValidation';
+import { QuizItem, WordItem, WordBankOption, WordBankBlankAnswer } from '@/types/vocu';
 import {
   getLemmaCandidates,
   matchTermInMap,
@@ -20,6 +21,200 @@ import {
   resolveWordSet,
   CORS_HEADERS,
 } from '../helpers';
+
+type WordBankRebindResult = {
+  options: WordBankOption[];
+  answers: WordBankBlankAnswer[];
+  error?: string;
+};
+
+function termsReferToSameWord(left: string, right: string): boolean {
+  const rightCandidates = new Set(getLemmaCandidates(right));
+  return getLemmaCandidates(left).some((candidate) => rightCandidates.has(candidate));
+}
+
+function validateMultipleChoiceCloze(
+  options: Array<{ label: string; term: string }>,
+  correctLabel: string,
+  targetTerm: string
+): string | null {
+  const requiredLabels = ['A', 'B', 'C', 'D'];
+  if (options.length !== requiredLabels.length) {
+    return '單句四選一必須恰好包含 4 個選項。';
+  }
+
+  const optionByLabel = new Map<string, { label: string; term: string }>();
+  for (const option of options) {
+    const label = String(option.label || '').trim().toUpperCase();
+    const term = String(option.term || '').trim();
+    if (!requiredLabels.includes(label) || optionByLabel.has(label)) {
+      return `選項代號「${label || '空白'}」無效或重複，必須各有 A、B、C、D。`;
+    }
+    if (!term) return `選項「${label}」不可為空白。`;
+    optionByLabel.set(label, { ...option, label, term });
+  }
+
+  if (requiredLabels.some((label) => !optionByLabel.has(label))) {
+    return '選項代號必須完整包含 A、B、C、D。';
+  }
+
+  const normalizedCorrectLabel = String(correctLabel || '').trim().toUpperCase();
+  const correctOption = optionByLabel.get(normalizedCorrectLabel);
+  if (!correctOption) return '正確答案代號必須是 A、B、C、D 其中之一。';
+  if (!String(targetTerm || '').trim() || !termsReferToSameWord(correctOption.term, targetTerm)) {
+    return `正確選項「${correctOption.term}」與目標單字「${targetTerm || '空白'}」不一致。`;
+  }
+  return null;
+}
+
+function findWordIdForClozeOption(
+  words: WordItem[],
+  term: string,
+  pos: string,
+  preferredWordId?: string
+): string | undefined {
+  const termCandidates = new Set(getLemmaCandidates(term));
+  const matchingWords = words.filter((word) =>
+    getLemmaCandidates(word.term).some((candidate) => termCandidates.has(candidate))
+  );
+  if (matchingWords.length === 0) return undefined;
+
+  const normalizedTerm = term.trim().toLowerCase();
+  const exactMatches = matchingWords.filter(
+    (word) => word.term.trim().toLowerCase() === normalizedTerm
+  );
+  const pool = exactMatches.length > 0 ? exactMatches : matchingWords;
+  const preferred = pool.find((word) => word.id === preferredWordId);
+  if (preferred) return preferred.id;
+  if (pool.length === 1) return pool[0].id;
+
+  const wantedPos = normalizePosGroups(pos);
+  const candidates = wantedPos.length > 0
+    ? pool.filter((word) =>
+        normalizePosGroups(word.pos).some((group) => wantedPos.includes(group))
+      )
+    : pool;
+
+  return candidates.length === 1 ? candidates[0].id : undefined;
+}
+
+function rebindWordBankCloze(
+  options: Array<WordBankOption | string>,
+  answers: WordBankBlankAnswer[],
+  targetWords: WordItem[]
+): WordBankRebindResult {
+  const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
+  const normalizedOptions: WordBankOption[] = options.map((rawOption, index) => {
+    if (typeof rawOption === 'string') {
+      const raw = rawOption.trim();
+      const prefixed = raw.match(/^(?:\(([A-J])\)\s*|([A-J])[.):：]\s*|([A-J])\s+)(.+)$/);
+      return {
+        letter: String(prefixed?.[1] || prefixed?.[2] || prefixed?.[3] || letters[index] || '').toUpperCase(),
+        wordId: '',
+        term: String(prefixed?.[4] || raw).trim(),
+        pos: '',
+        definition: '',
+      };
+    }
+    const raw = (rawOption || {}) as unknown as Record<string, unknown>;
+    return {
+      ...(raw as unknown as WordBankOption),
+      letter: String(raw.letter || raw.label || letters[index] || '').replace(/[()]/g, '').trim().toUpperCase(),
+      wordId: String(raw.wordId || ''),
+      term: String(raw.term || raw.word || raw.text || raw.value || '').trim(),
+      pos: String(raw.pos || ''),
+      definition: String(raw.definition || ''),
+    };
+  });
+  const normalizedAnswers: WordBankBlankAnswer[] = answers.map((rawAnswer) => {
+    const raw = (rawAnswer || {}) as unknown as Record<string, unknown>;
+    return {
+      ...(raw as unknown as WordBankBlankAnswer),
+      blankNumber: Number(raw.blankNumber || raw.blank_index || 0),
+      optionLetter: String(raw.optionLetter || raw.letter || raw.answer || '').replace(/[()]/g, '').trim().toUpperCase(),
+      wordId: String(raw.wordId || ''),
+      term: String(raw.term || raw.word || raw.text || '').trim(),
+      explanation: String(raw.explanation || ''),
+    };
+  });
+
+  if (normalizedOptions.length !== 10 || normalizedAnswers.length !== 10) {
+    return { options: [], answers: [], error: '文意選填必須包含 10 個選項與 10 個答案。' };
+  }
+
+  const reboundOptions = normalizedOptions.map((option) => {
+    const wordId = findWordIdForClozeOption(
+      targetWords,
+      option.term,
+      option.pos,
+      option.wordId
+    );
+    return wordId ? { ...option, wordId } : null;
+  });
+  const unmatchedOptions = normalizedOptions.filter((_, index) => !reboundOptions[index]);
+  if (unmatchedOptions.length > 0) {
+    return {
+      options: [],
+      answers: [],
+      error: `找不到選項對應的單字、詞性不符或無法唯一判定：${unmatchedOptions.slice(0, 5).map((option) => option.term).join(', ')}`,
+    };
+  }
+
+  const optionByLetter = new Map<string, WordBankOption>();
+  const allowedLetters = new Set(letters);
+  for (let index = 0; index < reboundOptions.length; index++) {
+    const option = reboundOptions[index];
+    if (!option) continue;
+    const letter = String(option.letter || '').trim().toUpperCase();
+    if (!allowedLetters.has(letter) || optionByLetter.has(letter)) {
+      return { options: [], answers: [], error: `選項代號「${letter || '空白'}」無效或重複，必須使用 A–J。` };
+    }
+    const normalizedOption = { ...option, letter };
+    reboundOptions[index] = normalizedOption;
+    optionByLetter.set(letter, normalizedOption);
+  }
+
+  const reboundAnswers: WordBankBlankAnswer[] = [];
+  const seenBlankNumbers = new Set<number>();
+  for (const answer of normalizedAnswers) {
+    const blankNumber = Number(answer.blankNumber);
+    if (!Number.isInteger(blankNumber) || blankNumber < 1 || blankNumber > 10 || seenBlankNumbers.has(blankNumber)) {
+      return { options: [], answers: [], error: `答案空格編號「${answer.blankNumber}」無效或重複。` };
+    }
+    seenBlankNumbers.add(blankNumber);
+    const letter = String(answer.optionLetter || '').trim().replace(/[()]/g, '').toUpperCase();
+    const linkedOption = letter ? optionByLetter.get(letter) : undefined;
+    if (letter && !linkedOption) {
+      return { options: [], answers: [], error: `答案第 ${answer.blankNumber} 格的選項代號「${letter}」不存在。` };
+    }
+
+    const matchingOptions = linkedOption
+      ? [linkedOption]
+      : Array.from(optionByLetter.values()).filter((option) =>
+          termsReferToSameWord(answer.term, option.term)
+        );
+    const matchingOption = matchingOptions.find((option) =>
+      termsReferToSameWord(answer.term, option.term)
+    );
+    if (!matchingOption || matchingOptions.length !== 1) {
+      return {
+        options: [],
+        answers: [],
+        error: `答案第 ${answer.blankNumber} 格「${answer.term}」無法唯一對應到選項。`,
+      };
+    }
+    reboundAnswers.push({
+      ...answer,
+      optionLetter: matchingOption.letter,
+      wordId: matchingOption.wordId,
+    });
+  }
+
+  return {
+    options: reboundOptions as WordBankOption[],
+    answers: reboundAnswers,
+  };
+}
 
 export async function handleQuizWriteTool(
   toolName: string,
@@ -44,9 +239,11 @@ export async function handleQuizWriteTool(
           workspace.wordSets.map((s) => [s.title.trim().toLowerCase(), s])
         );
         const wordsBySetId = new Map<string, Set<string>>();
-        for (const w of workspace.words) {
-          if (!wordsBySetId.has(w.setId)) wordsBySetId.set(w.setId, new Set());
-          wordsBySetId.get(w.setId)!.add(w.term.trim().toLowerCase());
+        for (const set of workspace.wordSets) {
+          wordsBySetId.set(
+            set.id,
+            buildTermSet(workspace.words.filter((word) => wordBelongsToSet(word, set.id)))
+          );
         }
         const resolveItemSetId = (rawSetId?: string): string | null => {
           const raw = (rawSetId || (typeof args.setId === 'string' ? args.setId : '') || '').trim();
@@ -86,14 +283,14 @@ export async function handleQuizWriteTool(
           }
           let lemmaTerms = lemmaTermsCache.get(targetSetId);
           if (!lemmaTerms) {
-            lemmaTerms = buildTermSet(workspace.words.filter((w) => w.setId === targetSetId));
+            lemmaTerms = buildTermSet(workspace.words.filter((w) => wordBelongsToSet(w, targetSetId)));
             lemmaTermsCache.set(targetSetId, lemmaTerms);
           }
           const verr = validateQuizAgainstTerms(item as unknown as Record<string, unknown>, lemmaTerms);
           if (verr) {
             rejectedByMissingWord++;
             if (rejectedItems.length < 20) {
-              const reasonCode = verr.includes('選項') ? 'OPTION_NOT_IN_SET' : 'TARGET_NOT_IN_SET';
+              const reasonCode = verr.includes('選項') ? 'OPTION_NOT_IN_SET' : verr.includes('答案') ? 'ANSWER_NOT_IN_SET' : 'TARGET_NOT_IN_SET';
               rejectedItems.push({
                 index: i,
                 targetTerm: targetTermLabel,
@@ -203,10 +400,13 @@ export async function handleQuizWriteTool(
             }
             if ((!Array.isArray(item.options) || item.options.length === 0) && Array.isArray(item.answers) && item.answers.length === 10) {
               const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
-              const setWords = workspace.words.filter((w) => w.setId === targetSetId);
+              const setWords = workspace.words.filter((w) => wordBelongsToSet(w, targetSetId));
               const findSetWord = (t: string) => {
                 const cands = new Set(getLemmaCandidates(t));
-                return setWords.find((w) => getLemmaCandidates(w.term).some((c) => cands.has(c)));
+                const matches = setWords.filter((w) =>
+                  getLemmaCandidates(w.term).some((candidate) => cands.has(candidate))
+                );
+                return matches.length === 1 ? matches[0] : undefined;
               };
               const shuffledIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
               for (let k = shuffledIndices.length - 1; k > 0; k--) {
@@ -222,9 +422,9 @@ export async function handleQuizWriteTool(
                 letterByAnsIdx.set(ansIdx, letter);
                 return {
                   letter,
-                  wordId: matchedW?.id || `w-auto-${ansIdx}`,
+                  wordId: matchedW?.id || '',
                   term: ansTerm || matchedW?.term || '',
-                  pos: matchedW?.pos || 'n.',
+                  pos: matchedW?.pos || '',
                   definition: matchedW?.definition || '',
                 };
               });
@@ -236,7 +436,7 @@ export async function handleQuizWriteTool(
                 return {
                   blankNumber: ansIdx + 1,
                   optionLetter: letterByAnsIdx.get(ansIdx) || letters[ansIdx],
-                  wordId: matchedW?.id || `w-auto-${ansIdx}`,
+                  wordId: matchedW?.id || '',
                   term: ansTerm,
                   explanation: toTraditionalTW(String(obj.explanation || '').trim()),
                 };
@@ -259,7 +459,7 @@ export async function handleQuizWriteTool(
               item.options
                 .map((o) => {
                   const raw = o as unknown;
-                  if (typeof raw === 'string') return raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/i, '').trim().toLowerCase();
+                  if (typeof raw === 'string') return raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/, '').trim().toLowerCase();
                   const obj = (raw || {}) as Record<string, unknown>;
                   return String(obj.term || obj.word || obj.text || obj.value || '').trim().toLowerCase();
                 })
@@ -280,10 +480,7 @@ export async function handleQuizWriteTool(
             }
             if (allowedTerms && allowedTerms.size > 0) {
               for (const optTerm of uniqueTerms) {
-                const matched =
-                  allowedTerms.has(optTerm) ||
-                  getLemmaCandidates(optTerm).some((c) => allowedTerms.has(c));
-                if (!matched) {
+                if (!termInSet(allowedTerms, optTerm)) {
                   return NextResponse.json(
                     {
                       jsonrpc: '2.0',
@@ -306,7 +503,7 @@ export async function handleQuizWriteTool(
               let letter = wbLetters[idx];
               let term = '';
               if (typeof raw === 'string') {
-                term = raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/i, '').trim().toLowerCase();
+                term = raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/, '').trim().toLowerCase();
               } else if (raw && typeof raw === 'object') {
                 const obj = raw as Record<string, unknown>;
                 letter = String(obj.letter || obj.label || wbLetters[idx]).replace(/[()]/g, '').toUpperCase().slice(0, 1);
@@ -318,7 +515,7 @@ export async function handleQuizWriteTool(
               const aObj = (ans || {}) as unknown as Record<string, unknown>;
               const bNum = Number(aObj.blankNumber || aObj.blank_index || 0);
               const aLetter = String(aObj.optionLetter || aObj.letter || aObj.answer || '').replace(/[()]/g, '').toUpperCase().slice(0, 1);
-              const aTerm = String(aObj.term || aObj.word || aObj.text || '').replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/i, '').trim().toLowerCase();
+              const aTerm = String(aObj.term || aObj.word || aObj.text || '').replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/, '').trim().toLowerCase();
               const aExplanation = String(aObj.explanation || '').trim();
               if (!aExplanation) {
                 return NextResponse.json(
@@ -334,14 +531,14 @@ export async function handleQuizWriteTool(
                 );
               }
               const optTermForLetter = optMapByLetter.get(aLetter);
-              if (aTerm && optTermForLetter && aTerm !== optTermForLetter) {
+              if (!optTermForLetter || !aTerm || !termsReferToSameWord(aTerm, optTermForLetter)) {
                 return NextResponse.json(
                   {
                     jsonrpc: '2.0',
                     id,
                     error: {
                       code: -32602,
-                      message: `Pre-save validation failed (第 ${i + 1} 題 第 ${bNum} 格): answers 中的 optionLetter (${aLetter}) 對應到 options 的 "${optTermForLetter}"，但 answers.term 卻是 "${aTerm}"（選項洗牌後未同步更新答案代號）。請確保 optionLetter 與 options 完全一致。`,
+                      message: `Pre-save validation failed (第 ${i + 1} 題 第 ${bNum} 格): optionLetter「${aLetter || '空白'}」必須對應到存在的選項，且答案單字「${aTerm || '空白'}」必須與該選項「${optTermForLetter || '不存在'}」一致。`,
                     },
                   },
                   { headers: CORS_HEADERS }
@@ -513,8 +710,8 @@ export async function handleQuizWriteTool(
               }
               if (allowedTerms && allowedTerms.size > 0) {
                 for (const o of validOpts) {
-                  const t = extractMcTerm(o).toLowerCase();
-                  if (t && !allowedTerms.has(t)) {
+                  const t = extractMcTerm(o);
+                  if (t && !termInSet(allowedTerms, t)) {
                     return NextResponse.json(
                       {
                         jsonrpc: '2.0',
@@ -570,7 +767,7 @@ export async function handleQuizWriteTool(
               const targetKey = item.targetTerm ? item.targetTerm.trim().toLowerCase() : '';
               const matchedWord = targetKey
                 ? workspace.words.find(
-                    (w) => w.setId === resolvedSetId && w.term.trim().toLowerCase() === targetKey
+                    (w) => wordBelongsToSet(w, resolvedSetId) && w.term.trim().toLowerCase() === targetKey
                   ) || wordByTerm.get(targetKey)
                 : undefined;
               if (matchedWord) {
@@ -627,18 +824,68 @@ export async function handleQuizWriteTool(
             ...extraWordPatch,
             ...mcOptionsPatch,
             ...complexityPatch,
+            ...(item.type !== 'word_bank_cloze'
+              ? { explanation: toTraditionalTW(String(item.explanation || '').trim()) }
+              : {}),
             setId: resolvedSetId,
             id: item.id || `quiz-mcp-${Date.now()}-${idx}`,
-            questionHash:
-              item.questionHash ||
-              computeQuestionHash(String(fallbackText || `${Date.now()}-${idx}`)),
+            questionHash: computeQuestionHash(String(fallbackText || `${Date.now()}-${idx}`)),
             createdAt: item.createdAt || new Date().toISOString(),
             source: item.source || ('mcp_agent' as const),
           };
         });
 
+        // Validate four-option cloze labels and ensure the correct option matches the target word.
+        for (const item of normalizedIncoming) {
+          if (item.type !== 'multiple_choice_cloze') continue;
+          const validationError = validateMultipleChoiceCloze(
+            item.options,
+            item.correctLabel,
+            item.targetTerm
+          );
+          if (validationError) {
+            return NextResponse.json(
+              {
+                jsonrpc: '2.0',
+                id,
+                error: {
+                  code: -32602,
+                  message: `題目「${item.id}」無法寫入：${validationError}，未儲存題目。`,
+                },
+              },
+              { headers: CORS_HEADERS }
+            );
+          }
+        }
+
+        // Rebind every word-bank option to a unique target-set word, then derive each answer ID from its option letter.
+        for (const item of normalizedIncoming) {
+          if (item.type !== 'word_bank_cloze') continue;
+          const targetWords = workspace.words.filter((word) => wordBelongsToSet(word, item.setId));
+          const rebound = rebindWordBankCloze(
+            item.options as Parameters<typeof rebindWordBankCloze>[0],
+            item.answers,
+            targetWords
+          );
+          if (rebound.error) {
+            return NextResponse.json(
+              {
+                jsonrpc: '2.0',
+                id,
+                error: {
+                  code: -32602,
+                  message: `題目「${item.title}」無法寫入：${rebound.error}，未儲存題目。`,
+                },
+              },
+              { headers: CORS_HEADERS }
+            );
+          }
+          item.options = rebound.options;
+          item.answers = rebound.answers;
+        }
+
         // Built-in questionHash dedup (same normalization as check_question_hash)
-        const existingSubQuizzes = await loadMcpQuizzesFromSubcollection();
+        const existingSubQuizzes = await loadMcpQuizzesFromSubcollection(true);
         const existingHashes = new Set<string>();
         for (const q of [...workspace.quizBank, ...existingSubQuizzes]) {
           if (q.questionHash) existingHashes.add(q.questionHash);
@@ -744,8 +991,11 @@ export async function handleQuizWriteTool(
         const warnings: Array<{ index: number; targetTerm: string; code: string; detail: string }> = [];
         const wordsBySetIdList = new Map<string, typeof workspace.words>();
         for (const w of workspace.words) {
-          if (!wordsBySetIdList.has(w.setId)) wordsBySetIdList.set(w.setId, []);
-          wordsBySetIdList.get(w.setId)!.push(w);
+          for (const membershipId of getWordSetIds(w)) {
+            if (!wordsBySetIdList.has(membershipId)) wordsBySetIdList.set(membershipId, []);
+            const bucket = wordsBySetIdList.get(membershipId)!;
+            if (!bucket.some((item) => item.id === w.id)) bucket.push(w);
+          }
         }
         dedupedIncoming.forEach((q, idx) => {
           if (q.type === 'multiple_choice_cloze' && (!Array.isArray(q.options) || q.options.length === 0)) {
@@ -763,7 +1013,7 @@ export async function handleQuizWriteTool(
               }).length;
               if (samePosCount < 3) {
                 warnings.push({
-                  index: idx,
+                  index: dedupedOrigIndices[idx] ?? idx,
                   targetTerm: q.targetTerm,
                   code: 'INSUFFICIENT_SAME_POS_DISTRACTORS',
                   detail: `目標單字集同詞性（${targetPos}）干擾項僅 ${samePosCount} 個（不足 3 個），前端動態抽選項時會降級混用其他詞性。`,
@@ -846,11 +1096,17 @@ export async function handleQuizWriteTool(
             ...promotedSets.filter((s) => touchedSetIds.has(s.id)),
             ...promotedSets.filter((s) => !touchedSetIds.has(s.id)),
           ];
-          await saveWorkspaceToFirestore({
+          const promoteRes = await saveWorkspaceToFirestore({
             ...workspace,
             wordSets: reorderedSets,
             updatedAt: new Date().toISOString(),
-          });
+          }, workspace);
+          if (!promoteRes.ok) {
+            return NextResponse.json(
+              { jsonrpc: '2.0', id, error: { code: -32603, message: `題目已儲存，但置頂單字集失敗：${promoteRes.error}` } },
+              { status: 500, headers: CORS_HEADERS }
+            );
+          }
         }
 
         return NextResponse.json(
@@ -905,7 +1161,7 @@ export async function handleQuizWriteTool(
             .replace(/[a-zA-Z]*_{3,}[a-zA-Z]*/g, '{{BLANK}}')
             .trim();
 
-        const subQuizzes = await loadMcpQuizzesFromSubcollection();
+        const subQuizzes = await loadMcpQuizzesFromSubcollection(true);
         const subMap = new Map(subQuizzes.map((q) => [q.id, q]));
         const mainIndexMap = new Map(workspace.quizBank.map((q, idx) => [q.id, idx]));
         const nextMainBank = [...workspace.quizBank];
@@ -929,10 +1185,15 @@ export async function handleQuizWriteTool(
             continue;
           }
 
-          const nextSetId =
-            typeof patch.setId === 'string' && patch.setId.trim()
-              ? resolveSetId(patch.setId) || existing.setId
-              : existing.setId;
+          const requestedSetId = typeof patch.setId === 'string' ? patch.setId.trim() : '';
+          const resolvedRequestedSetId = requestedSetId ? resolveSetId(requestedSetId) : null;
+          if (requestedSetId && !resolvedRequestedSetId) {
+            return NextResponse.json(
+              { jsonrpc: '2.0', id, error: { code: -32602, message: `找不到單字集：${requestedSetId}` } },
+              { headers: CORS_HEADERS }
+            );
+          }
+          const nextSetId = resolvedRequestedSetId || existing.setId;
 
           let nextItem: QuizItem;
           if (existing.type === 'word_bank_cloze') {
@@ -1007,7 +1268,7 @@ export async function handleQuizWriteTool(
                   : existing.targetTerm,
               explanation:
                 typeof patch.explanation === 'string' && patch.explanation.trim()
-                  ? patch.explanation.trim()
+                  ? toTraditionalTW(patch.explanation.trim())
                   : existing.explanation,
               ...(nextComplexity ? { complexity: nextComplexity } : {}),
               questionHash:
@@ -1047,7 +1308,7 @@ export async function handleQuizWriteTool(
                   : existing.chineseHint,
               explanation:
                 typeof patch.explanation === 'string' && patch.explanation.trim()
-                  ? patch.explanation.trim()
+                  ? toTraditionalTW(patch.explanation.trim())
                   : existing.explanation,
               ...(nextComplexity ? { complexity: nextComplexity } : {}),
               questionHash:
@@ -1057,10 +1318,84 @@ export async function handleQuizWriteTool(
             };
           }
 
+          if (nextItem.type === 'multiple_choice_cloze') {
+            const validationError = validateMultipleChoiceCloze(
+              nextItem.options,
+              nextItem.correctLabel,
+              nextItem.targetTerm
+            );
+            if (validationError) {
+              return NextResponse.json(
+                {
+                  jsonrpc: '2.0',
+                  id,
+                  error: {
+                    code: -32602,
+                    message: `題目「${nextItem.id}」無法更新：${validationError}，未更新題目。`,
+                  },
+                },
+                { headers: CORS_HEADERS }
+              );
+            }
+          }
+
+          if (nextItem.type === 'word_bank_cloze') {
+            const targetWords = workspace.words.filter((word) => wordBelongsToSet(word, nextItem.setId));
+            const rebound = rebindWordBankCloze(nextItem.options, nextItem.answers, targetWords);
+            if (rebound.error) {
+              return NextResponse.json(
+                {
+                  jsonrpc: '2.0',
+                  id,
+                  error: {
+                    code: -32602,
+                    message: `題目「${nextItem.id}」無法更新：${rebound.error}，未更新題目。`,
+                  },
+                },
+                { headers: CORS_HEADERS }
+              );
+            }
+            nextItem = {
+              ...nextItem,
+              options: rebound.options,
+              answers: rebound.answers,
+            };
+          }
+
+          if ('targetTerm' in nextItem && existing.type !== 'word_bank_cloze' &&
+              (nextItem.setId !== existing.setId ||
+                nextItem.targetTerm !== existing.targetTerm ||
+                ('pos' in nextItem && 'pos' in existing && nextItem.pos !== existing.pos))) {
+            const targetWords = workspace.words.filter((word) => wordBelongsToSet(word, nextItem.setId));
+            const sourceWord = workspace.words.find((word) => word.id === existing.wordId);
+            const targetPos = 'pos' in nextItem
+              ? String(nextItem.pos || '')
+              : String(sourceWord?.pos || '');
+            const lookupTerm = 'baseTerm' in nextItem && String(nextItem.baseTerm || '').trim()
+              ? String(nextItem.baseTerm)
+              : String(nextItem.targetTerm || '');
+            const reboundWordId = findWordIdForClozeOption(
+              targetWords,
+              lookupTerm,
+              targetPos,
+              existing.setId === nextItem.setId ? existing.wordId : undefined
+            );
+            if (!reboundWordId) {
+              return NextResponse.json(
+                { jsonrpc: '2.0', id, error: { code: -32602, message: `目標單字集「${nextItem.setId}」找不到目標單字「${nextItem.targetTerm}」，未更新題目。` } },
+                { headers: CORS_HEADERS }
+              );
+            }
+            nextItem = { ...nextItem, wordId: reboundWordId };
+          }
+
+          // If a legacy/main-bank duplicate exists, update it as well as the
+          // subcollection copy so stale content cannot reappear after cleanup.
           if (fromSub) {
             subMap.set(targetId, nextItem);
             subItemsToSave.push(nextItem);
-          } else if (mainIdx !== undefined) {
+          }
+          if (mainIdx !== undefined) {
             nextMainBank[mainIdx] = nextItem;
             mainBankModified = true;
           }
@@ -1086,7 +1421,7 @@ export async function handleQuizWriteTool(
             ...workspace,
             quizBank: nextMainBank,
             updatedAt: new Date().toISOString(),
-          });
+          }, workspace);
           if (!mainRes.ok) {
             return NextResponse.json(
               {
@@ -1121,13 +1456,20 @@ export async function handleQuizWriteTool(
       }
 
       if (toolName === 'delete_quiz_items') {
-        let quizIds = Array.isArray(args.quizIds)
-          ? args.quizIds.map((x: unknown) => String(x).trim()).filter(Boolean)
+        let quizIds: string[] = Array.isArray(args.quizIds)
+          ? Array.from(
+              new Set<string>(
+                args.quizIds
+                  .map((x: unknown) => String(x ?? '').trim())
+                  .filter((value: string) => value.length > 0)
+              )
+            )
           : [];
         const filterObj =
           args.filter && typeof args.filter === 'object' ? (args.filter as Record<string, unknown>) : null;
+        const allSubQuizzes = await loadMcpQuizzesFromSubcollection(true);
         if (quizIds.length === 0 && filterObj) {
-          const subQ = await loadMcpQuizzesFromSubcollection();
+          const subQ = allSubQuizzes;
           const answeredSet = new Set(
             (workspace.practiceLogs || []).map((l) => l.questionHash).filter((h): h is string => Boolean(h && h.trim()))
           );
@@ -1136,7 +1478,10 @@ export async function handleQuizWriteTool(
               .filter(([, sc]) => sc >= 4)
               .map(([h]) => h)
           );
-          let matched = subQ;
+          const allStoredQuizzes = Array.from(
+            new Map([...workspace.quizBank, ...subQ].map((quiz) => [quiz.id, quiz])).values()
+          );
+          let matched = allStoredQuizzes;
           if (typeof filterObj.setId === 'string' && filterObj.setId.trim()) {
             const ms = resolveWordSet(workspace.wordSets, filterObj.setId);
             if (!ms) {
@@ -1166,11 +1511,28 @@ export async function handleQuizWriteTool(
           }
           if (typeof filterObj.targetTerm === 'string' && filterObj.targetTerm.trim()) {
             const cands = new Set(getLemmaCandidates(filterObj.targetTerm));
-            matched = matched.filter(
-              (q) =>
-                q.type !== 'word_bank_cloze' &&
-                getLemmaCandidates(String(q.targetTerm || '')).some((c) => cands.has(c))
-            );
+            matched = matched.filter((q) => {
+              if (q.type === 'word_bank_cloze') {
+                return (q.answers || []).some((answer) => {
+                  const raw = typeof answer === 'string'
+                    ? answer
+                    : answer && typeof answer === 'object'
+                      ? String(
+                          (answer as unknown as Record<string, unknown>).term ||
+                          (answer as unknown as Record<string, unknown>).word ||
+                          (answer as unknown as Record<string, unknown>).answer ||
+                          (answer as unknown as Record<string, unknown>).text ||
+                          (answer as unknown as Record<string, unknown>).value ||
+                          ''
+                        )
+                      : '';
+                  const term = raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:：]\s*|[A-J]\s+)/, '').trim();
+                  return term !== '' && getLemmaCandidates(term).some((candidate) => cands.has(candidate));
+                });
+              }
+              const term = String(q.targetTerm || '');
+              return term !== '' && getLemmaCandidates(term).some((candidate) => cands.has(candidate));
+            });
           }
           if (typeof filterObj.isAnswered === 'boolean') {
             matched = matched.filter(
@@ -1231,6 +1593,66 @@ export async function handleQuizWriteTool(
           );
         }
 
+        const deleteIdSet = new Set(quizIds);
+        const subDeletedCount = allSubQuizzes.filter((quiz) => deleteIdSet.has(quiz.id)).length;
+        const nextMainBank = workspace.quizBank.filter((quiz) => !deleteIdSet.has(quiz.id));
+        const mainDeletedCount = workspace.quizBank.length - nextMainBank.length;
+        if (mainDeletedCount > 0) {
+          const mainRes = await saveWorkspaceToFirestore(
+            { ...workspace, quizBank: nextMainBank, updatedAt: new Date().toISOString() },
+            workspace
+          );
+          if (!mainRes.ok) {
+            return NextResponse.json(
+              {
+                jsonrpc: '2.0',
+                id,
+                error: { code: -32603, message: `子集合題目已刪除，但主題庫更新失敗：${mainRes.error}` },
+              },
+              { status: 500, headers: CORS_HEADERS }
+            );
+          }
+        }
+        const allStoredQuizzes = Array.from(
+          new Map([...workspace.quizBank, ...allSubQuizzes].map((quiz) => [quiz.id, quiz])).values()
+        );
+        const deletedQuizzes = allStoredQuizzes.filter((quiz) => deleteIdSet.has(quiz.id));
+        const retainedQuestionHashes = new Set(
+          allStoredQuizzes
+            .filter((quiz) => !deleteIdSet.has(quiz.id))
+            .map((quiz) => quiz.questionHash)
+            .filter(Boolean)
+        );
+        const questionHashesToRemove = new Set(
+          deletedQuizzes
+            .map((quiz) => quiz.questionHash)
+            .filter((hash) => Boolean(hash) && !retainedQuestionHashes.has(hash))
+        );
+        if (questionHashesToRemove.size > 0) {
+          const ratingsRes = await updateWorkspaceTransaction((current) => {
+            if (!current) return { error: '找不到工作區資料。' };
+            if (!current.settings?.questionRatings) return { next: current, result: undefined };
+            const questionRatings = Object.fromEntries(
+              Object.entries(current.settings.questionRatings).filter(([hash]) => !questionHashesToRemove.has(hash))
+            );
+            return {
+              next: { ...current, settings: { ...current.settings, questionRatings }, updatedAt: new Date().toISOString() },
+              result: undefined,
+            };
+          });
+          if (!ratingsRes.ok) {
+            return NextResponse.json(
+              {
+                jsonrpc: '2.0',
+                id,
+                error: { code: -32603, message: `題目已刪除，但評分紀錄清理失敗，請重試：${ratingsRes.error || 'Firestore transaction failed'}` },
+              },
+              { status: 500, headers: CORS_HEADERS }
+            );
+          }
+        }
+        const deletedCount = new Set(deletedQuizzes.map((quiz) => quiz.id)).size;
+
         return NextResponse.json(
           {
             jsonrpc: '2.0',
@@ -1239,7 +1661,7 @@ export async function handleQuizWriteTool(
               content: [
                 {
                   type: 'text',
-                  text: `已成功從題庫刪除 ${quizIds.length} 筆題目。`,
+                  text: `已成功從題庫刪除 ${deletedCount} 筆題目（主題庫 ${mainDeletedCount}、子集合 ${subDeletedCount}）。`,
                 },
               ],
             },
@@ -1250,7 +1672,7 @@ export async function handleQuizWriteTool(
 
       if (toolName === 'move_quiz_items') {
         const quizIds = Array.isArray(args.quizIds)
-          ? (args.quizIds as unknown[]).map((v) => String(v || '').trim()).filter(Boolean)
+          ? Array.from(new Set((args.quizIds as unknown[]).map((v) => String(v || '').trim()).filter(Boolean)))
           : [];
         const rawTargetSet = String(args.targetSetId || '').trim();
         if (quizIds.length === 0 || !rawTargetSet) {
@@ -1278,16 +1700,9 @@ export async function handleQuizWriteTool(
           );
         }
 
-        const targetTermsMap = new Map<string, string>();
-        for (const w of workspace.words) {
-          if (w.setId !== targetSet.id) continue;
-          const k = String(w.term || '').trim().toLowerCase();
-          if (k && !targetTermsMap.has(k)) targetTermsMap.set(k, w.id);
-          const np = normalizePhraseFormula(k);
-          if (np && !targetTermsMap.has(np)) targetTermsMap.set(np, w.id);
-        }
-
-        const subQuizzes = await loadMcpQuizzesFromSubcollection();
+        const targetWords = workspace.words.filter((w) => wordBelongsToSet(w, targetSet.id));
+        const targetTerms = buildTermSet(targetWords);
+        const subQuizzes = await loadMcpQuizzesFromSubcollection(true);
         const subMap = new Map(subQuizzes.map((q) => [q.id, q]));
         const mainIndexMap = new Map(workspace.quizBank.map((q, idx) => [q.id, idx]));
         const nextMainBank = [...workspace.quizBank];
@@ -1307,19 +1722,97 @@ export async function handleQuizWriteTool(
 
           let updated: QuizItem;
           if (existing.type === 'word_bank_cloze') {
-            updated = { ...existing, setId: targetSet.id };
-          } else {
-            const baseTerm = 'baseTerm' in existing ? String(existing.baseTerm || '') : '';
-            const reboundWordId = matchTermInMap(targetTermsMap, String(existing.targetTerm || ''), baseTerm);
+            const rebound = rebindWordBankCloze(existing.options, existing.answers, targetWords);
+            if (rebound.error) {
+              return NextResponse.json(
+                {
+                  jsonrpc: '2.0',
+                  id,
+                  error: {
+                    code: -32602,
+                    message: `題目「${existing.id}」無法搬移至「${targetSet.title}」：${rebound.error}，未搬移題目。`,
+                  },
+                },
+                { headers: CORS_HEADERS }
+              );
+            }
             updated = {
               ...existing,
               setId: targetSet.id,
-              ...(reboundWordId ? { wordId: reboundWordId } : {}),
+              options: rebound.options,
+              answers: rebound.answers,
             };
+          } else {
+            const sourceWord = workspace.words.find((word) => word.id === existing.wordId);
+            const targetPos = 'pos' in existing
+              ? String(existing.pos || '')
+              : String(sourceWord?.pos || '');
+            const lookupTerm = 'baseTerm' in existing && String(existing.baseTerm || '').trim()
+              ? String(existing.baseTerm)
+              : String(existing.targetTerm || '');
+            const reboundWordId = findWordIdForClozeOption(
+              targetWords,
+              lookupTerm,
+              targetPos
+            );
+            if (!reboundWordId) {
+              return NextResponse.json(
+                {
+                  jsonrpc: '2.0',
+                  id,
+                  error: {
+                    code: -32602,
+                    message: `目標單字集「${targetSet.title}」找不到題目「${existing.targetTerm}」對應的單字，未搬移題目。`,
+                  },
+                },
+                { headers: CORS_HEADERS }
+              );
+            }
+            updated = { ...existing, setId: targetSet.id, wordId: reboundWordId };
           }
 
+          if (updated.type === 'multiple_choice_cloze') {
+            const choiceError = validateMultipleChoiceCloze(
+              updated.options,
+              updated.correctLabel,
+              updated.targetTerm
+            );
+            if (choiceError) {
+              return NextResponse.json(
+                {
+                  jsonrpc: '2.0',
+                  id,
+                  error: {
+                    code: -32602,
+                    message: `題目「${updated.id}」無法搬移：${choiceError}，未搬移題目。`,
+                  },
+                },
+                { headers: CORS_HEADERS }
+              );
+            }
+          }
+
+          const validationError = validateQuizAgainstTerms(
+            updated as unknown as Record<string, unknown>,
+            targetTerms
+          );
+          if (validationError) {
+            return NextResponse.json(
+              {
+                jsonrpc: '2.0',
+                id,
+                error: {
+                  code: -32602,
+                  message: `題目「${existing.id}」無法搬移至「${targetSet.title}」：${validationError}`,
+                },
+              },
+              { headers: CORS_HEADERS }
+            );
+          }
+
+          // Keep duplicate copies in the main bank and quiz subcollection aligned.
           if (fromSub) subItemsToSave.push(updated);
-          else if (mainIdx !== undefined) {
+          if (mainIdx !== undefined) {
             nextMainBank[mainIdx] = updated;
             mainBankModified = true;
           }
@@ -1345,7 +1838,7 @@ export async function handleQuizWriteTool(
             ...workspace,
             quizBank: nextMainBank,
             updatedAt: new Date().toISOString(),
-          });
+          }, workspace);
           if (!mainRes.ok) {
             return NextResponse.json(
               {

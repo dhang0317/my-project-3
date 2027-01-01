@@ -1,5 +1,7 @@
 'use client';
 
+import { wordBelongsToSet, getWordSetIds } from '@/lib/wordMembership';
+
 import { toTraditionalTW } from '@/lib/zhConvert';
 import React, { useState } from 'react';
 import { Upload, X } from 'lucide-react';
@@ -215,7 +217,7 @@ export function ImportControl({ defaultSetId }: { defaultSetId?: string }) {
         return baseItem as never;
       });
 
-      const targetTerms = buildTermSet(words.filter((w) => w.setId === targetId));
+      const targetTerms = buildTermSet(words.filter((w) => wordBelongsToSet(w, targetId)));
       const accepted: typeof importedItems = [];
       const rejected: string[] = [];
       importedItems.forEach((item, idx) => {
@@ -271,7 +273,7 @@ export function ImportControl({ defaultSetId }: { defaultSetId?: string }) {
         匯入
       </button>
       {isImportMenuOpen && (
-        <div className="absolute left-0 lg:left-auto lg:right-0 top-full mt-1.5 z-30 min-w-[136px] rounded-xl bg-[#222225] border border-white/15 shadow-xl p-1 flex flex-col">
+        <div className="absolute left-0 lg:left-auto lg:right-0 top-full mt-1.5 z-30 min-w-[136px] rounded-xl bg-[#000000] border border-white/15 shadow-xl p-1 flex flex-col">
           <button
             type="button"
             onClick={() => {

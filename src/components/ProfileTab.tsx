@@ -30,6 +30,7 @@ export function ProfileTab() {
     importBackupJson,
     addCustomQuizItem,
     resetToDemoData,
+    workspaceSyncError,
   } = useVocu();
 
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -82,40 +83,54 @@ export function ProfileTab() {
     }
   };
 
-  const handleExportJson = () => {
-    const jsonStr = exportBackupJson();
-    const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `vocu-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    setBackupMessage({
-      type: 'success',
-      text: '已成功匯出 JSON 備份檔案！',
-    });
+  const handleExportJson = async () => {
+    try {
+      const jsonStr = await exportBackupJson();
+      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `vocu-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupMessage({
+        type: 'success',
+        text: '已成功匯出完整 JSON 備份（包含所有雲端題庫）！',
+      });
+    } catch (err) {
+      setBackupMessage({
+        type: 'error',
+        text: `備份失敗，未產生不完整檔案：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       const content = String(reader.result || '');
-      const res = importBackupJson(content);
+      const res = await importBackupJson(content);
       setBackupMessage({
         type: res.success ? 'success' : 'error',
         text: res.message,
+      });
+      e.target.value = '';
+    };
+    reader.onerror = () => {
+      setBackupMessage({
+        type: 'error',
+        text: '無法讀取備份檔案，請重新選擇檔案。',
       });
     };
     reader.readAsText(file);
   };
 
   // 模擬 MCP Agent (Claude) 根據當前弱點單字推送一道全新語境題目進 Vocu 題庫
-  const handleSimulateMcpPush = () => {
+  const handleSimulateMcpPush = async () => {
     const targetWord =
       words.find((w) => w.wrongCount > 0) || words[0];
     if (!targetWord) return;
@@ -123,7 +138,7 @@ export function ProfileTab() {
     const newSentence = `In a recent MCP-assisted study session, researchers demonstrated how understanding "${'{{BLANK}}'}" can significantly accelerate mastery when reviewing real-world contexts [Agent Push #${quizBank.length + 1}].`;
     const hash = computeQuestionHash(`${targetWord.id}:${newSentence}`);
 
-    addCustomQuizItem({
+    const saved = await addCustomQuizItem({
       id: `quiz-mcp-${Date.now()}`,
       setId: targetWord.setId,
       type: 'letter_hint_cloze',
@@ -138,6 +153,12 @@ export function ProfileTab() {
       createdAt: new Date().toISOString(),
       source: 'mcp_agent',
     });
+
+    if (!saved) {
+      setMcpSimulatedMsg('題目雲端儲存失敗，請稍後重試；本機題庫未更新。');
+      setTimeout(() => setMcpSimulatedMsg(null), 5000);
+      return;
+    }
 
     setMcpSimulatedMsg(
       `已接收 Claude MCP 推送的全新語境題目（目標字詞：${targetWord.term}，雜湊：${hash}）！`
@@ -157,6 +178,12 @@ export function ProfileTab() {
         <p className="text-sm text-zinc-400 mt-1">
           管理你的帳號同步、動態防重複出題參數、JSON 備份以及 MCP Server 串接
         </p>
+        {workspaceSyncError && (
+          <div role="alert" className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            <div className="font-semibold">雲端同步提醒</div>
+            <p className="mt-1 break-words">{workspaceSyncError}</p>
+          </div>
+        )}
       </header>
 
       {/* 3. Agent 連線（MCP Server 設定區） */}

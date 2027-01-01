@@ -9,6 +9,7 @@ import {
   UserSettings,
   SentenceComplexity,
 } from '@/types/vocu';
+import { getWordSetIds } from './wordMembership';
 
 export interface WordPriorityAnalysis {
   word: WordItem;
@@ -18,9 +19,19 @@ export interface WordPriorityAnalysis {
   reasonText: string;
 }
 
+function shuffleArr<T>(arr: T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 function inScope(p: { setId: string; setIds?: Set<string> }, id: string): boolean {
   if (p.setId === 'all') return true;
-  return p.setIds ? p.setIds.has(id) : id === p.setId;
+  if (p.setIds) return p.setIds.size > 0 && p.setIds.has(id);
+  return Boolean(p.setId) && id === p.setId;
 }
 
 /** 依答案單字分組後輪流穿插（round-robin），避免相同答案的題目連續出現。 */
@@ -33,10 +44,10 @@ function spreadByTargetTerm<T extends { targetTerm?: string }>(items: T[]): T[] 
     if (list) list.push(item);
     else groups.set(key, [item]);
   }
-  const buckets = Array.from(groups.values());
+  const buckets = shuffleArr(Array.from(groups.values()));
   // 每組內部先洗牌，再依數量由多到少（同數量隨機）輪流抽題
-  for (const b of buckets) b.sort(() => Math.random() - 0.5);
-  buckets.sort((a, b) => b.length - a.length || Math.random() - 0.5);
+  for (const b of buckets) b.splice(0, b.length, ...shuffleArr(b));
+  buckets.sort((a, b) => b.length - a.length);
 
   const result: T[] = [];
   const maxLen = buckets[0]?.length || 0;
@@ -45,8 +56,7 @@ function spreadByTargetTerm<T extends { targetTerm?: string }>(items: T[]): T[] 
     for (const b of buckets) {
       if (round < b.length) layer.push(b[round]);
     }
-    layer.sort(() => Math.random() - 0.5);
-    result.push(...layer);
+    result.push(...shuffleArr(layer));
   }
   return result;
 }
@@ -131,16 +141,12 @@ export function buildLetterHintQuizSession(params: {
     excludedDuplicateHashes: number;
   };
 } {
-  const { setId, words, quizBank, settings, questionCount = 9999, complexity = 'all' } = params;
+  const { quizBank, settings, questionCount = 9999, complexity = 'all' } = params;
   const retiredHashes = new Set(
     Object.entries(settings.questionRatings || {})
       .filter(([, score]) => score >= 4)
       .map(([hash]) => hash)
   );
-
-  const setWords = setId === 'all' ? words : words.filter((w) => inScope(params, w.setId));
-  const setWordIds = new Set(setWords.map((w) => w.id));
-  const setWordTerms = new Set(setWords.map((w) => String(w.term || '').trim().toLowerCase()));
 
   const isSingleWordTerm = (term?: string, pos?: string) => {
     const t = String(term || '').trim();
@@ -160,7 +166,7 @@ export function buildLetterHintQuizSession(params: {
       isSingleWordTerm(q.targetTerm, q.pos)
   );
 
-  const shuffled = [...candidates].sort(() => Math.random() - 0.5).slice(0, questionCount);
+  const shuffled = shuffleArr(candidates).slice(0, questionCount);
 
   return {
     questions: shuffled,
@@ -195,7 +201,7 @@ export function buildWordBankQuizSession(params: {
     isFreshPassage: boolean;
   };
 } {
-  const { setId, logs, quizBank, settings } = params;
+  const { logs, quizBank, settings } = params;
   const retiredHashes = Object.entries(settings.questionRatings || {})
     .filter(([, score]) => score >= 4)
     .map(([hash]) => hash);
@@ -210,12 +216,11 @@ export function buildWordBankQuizSession(params: {
 
   if (availablePassages.length > 0) {
     const picked = availablePassages[Math.floor(Math.random() * availablePassages.length)];
-    const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
     const answerByWordId = new Map(picked.answers.map((a) => [a.wordId, a.blankNumber]));
-    const shuffledRawOptions = [...picked.options].sort(() => Math.random() - 0.5);
+    const shuffledRawOptions = shuffleArr(picked.options);
     const shuffledOptions = shuffledRawOptions.map((opt, idx) => ({
       ...opt,
-      letter: letters[idx],
+      letter: String.fromCharCode(65 + idx),
       correctBlankIndex: opt.correctBlankIndex ?? answerByWordId.get(opt.wordId),
     }));
 
@@ -284,26 +289,16 @@ export function buildMultipleChoiceQuizSession(params: {
     excludedDuplicateHashes: number;
   };
 } {
-  const { setId, words, quizBank, settings, questionCount = 9999, complexity = 'all' } = params;
+  const { words, quizBank, settings, questionCount = 9999, complexity = 'all' } = params;
   const retiredHashes = new Set(
     Object.entries(settings.questionRatings || {})
       .filter(([, score]) => score >= 4)
       .map(([hash]) => hash)
   );
 
-  const setWords = setId === 'all' ? words : words.filter((w) => inScope(params, w.setId));
   const wordById = new Map(words.map((w) => [w.id, w]));
   const wordByTerm = new Map(words.map((w) => [String(w.term || '').trim().toLowerCase(), w]));
   const LABELS: Array<'A' | 'B' | 'C' | 'D'> = ['A', 'B', 'C', 'D'];
-  const shuffleArr = <T,>(arr: T[]) => {
-    const copy = [...arr];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    return copy;
-  };
-
   const hasDictPlaceholder = (s: string) =>
     /\b(?:sb|sth|sb's|one's|someone|something)\b/i.test(s) ||
     /[~/()\[\]…=]/.test(s) ||
@@ -370,17 +365,18 @@ export function buildMultipleChoiceQuizSession(params: {
     const posTags = normalizePosTags(w.pos);
     const entry: DistractorEntry = { term, key: term.toLowerCase(), setId: w.setId, isSingle, posTags };
     allAny.push(entry);
-    pushToMap(anyBySet, entry.setId, entry);
-    if (isSingle) {
-      allSingle.push(entry);
-      pushToMap(singleBySet, entry.setId, entry);
-    }
+    if (isSingle) allSingle.push(entry);
     for (const tag of posTags) {
       pushToMap(anyByPos, tag, entry);
-      pushToMap(anyBySetPos, `${entry.setId}|${tag}`, entry);
-      if (isSingle) {
-        pushToMap(singleByPos, tag, entry);
-        pushToMap(singleBySetPos, `${entry.setId}|${tag}`, entry);
+      if (isSingle) pushToMap(singleByPos, tag, entry);
+    }
+    for (const membershipId of getWordSetIds(w)) {
+      const scopedEntry = membershipId === entry.setId ? entry : { ...entry, setId: membershipId };
+      pushToMap(anyBySet, membershipId, scopedEntry);
+      if (isSingle) pushToMap(singleBySet, membershipId, scopedEntry);
+      for (const tag of posTags) {
+        pushToMap(anyBySetPos, `${membershipId}|${tag}`, scopedEntry);
+        if (isSingle) pushToMap(singleBySetPos, `${membershipId}|${tag}`, scopedEntry);
       }
     }
   }
@@ -431,6 +427,7 @@ export function buildMultipleChoiceQuizSession(params: {
     const isSingle = !/\s/.test(answerTerm);
     const targetTags = normalizePosTags(targetWord?.pos);
     const seen = new Set<string>([answerKey]);
+    if (targetWord?.term) seen.add(targetWord.term.trim().toLowerCase());
     const distractors: string[] = [];
 
     const bySetPosMap = isSingle ? singleBySetPos : anyBySetPos;

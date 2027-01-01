@@ -14,7 +14,7 @@ export function maskWordToken(token: string): string {
   if (!clean) return '';
 
   // 分離前後可能附帶的標點符號
-  const match = clean.match(/^([^\p{L}]*)([\p{L}'’-]+)([^\p{L}]*)$/u);
+  const match = clean.match(/^([^a-zA-Z]*)([a-zA-Z'-]+)([^a-zA-Z]*)$/);
   if (!match) return clean;
 
   const [, prefix, word, suffix] = match;
@@ -36,7 +36,7 @@ export function maskWordToken(token: string): string {
     return `${prefix}${word[0]}___${word[1]}${suffix}`;
   }
 
-  // 若單字結尾為常見複數詞形變化 "rs" / "es" 且長度 >= 6 (如 factors -> f_____rs)
+  // 若單字結尾為常見詞尾變化 "rs" / "ed" 且長度 >= 6 (如 factors -> f_____rs)
   if (word.length >= 6 && (word.toLowerCase().endsWith('rs') || word.toLowerCase().endsWith('ed'))) {
     const first = word[0];
     const tail = word.slice(-2);
@@ -66,8 +66,17 @@ export function generateLetterHintMask(targetTerm: string | undefined | null): s
  * 計算題幹雜湊 (questionHash)
  * 用於防重複出題演算法：確保使用者不會重複做到相同題幹語境的題目
  */
+export function normalizeQuestionStem(content: string): string {
+  return content
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
 export function computeQuestionHash(content: string): string {
-  const normalized = content.trim().toLowerCase().replace(/\s+/g, ' ');
+  const normalized = normalizeQuestionStem(content);
   let hash = 2166136261;
   for (let i = 0; i < normalized.length; i++) {
     hash ^= normalized.charCodeAt(i);
@@ -120,12 +129,13 @@ export function isNearMissSpelling(userAnswer: string, targetTerm: string, baseT
   const u = normalize(userAnswer);
   const t = normalize(targetTerm);
   if (!u || !t || u === t) return false;
-  const maxDist = t.length >= 6 ? 2 : t.length >= 4 ? 1 : 0;
-  if (maxDist === 0) return false;
-  if (levenshteinDistance(u, t) <= maxDist) return true;
-  if (baseTerm) {
-    const b = normalize(baseTerm);
-    if (b && levenshteinDistance(u, b) <= maxDist) return true;
+  const normalizedBase = baseTerm ? normalize(baseTerm) : '';
+  if (normalizedBase && u === normalizedBase) return false;
+  const targetMaxDist = t.length >= 6 ? 2 : t.length >= 4 ? 1 : 0;
+  if (targetMaxDist > 0 && levenshteinDistance(u, t) <= targetMaxDist) return true;
+  if (normalizedBase) {
+    const baseMaxDist = normalizedBase.length >= 6 ? 2 : normalizedBase.length >= 4 ? 1 : 0;
+    if (baseMaxDist > 0 && levenshteinDistance(u, normalizedBase) <= baseMaxDist) return true;
   }
   return false;
 }

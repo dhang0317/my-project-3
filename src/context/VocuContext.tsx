@@ -26,10 +26,15 @@ import {
   loadMcpQuizzesFromSubcollection,
   loadMcpQuizzesBySetId,
   saveMcpQuizzesToSubcollection,
+  deleteMcpQuizzesFromSubcollection,
+  deleteWordsWithQuizCleanup,
   deleteQuizzesBySetId,
+  updateWorkspaceTransaction,
+  type VocuWorkspaceDoc,
 } from '@/lib/firestoreSync';
 import { computeQuestionHash } from '@/lib/masking';
 import { getCanonicalPhraseKeys, sanitizeDefinition } from '@/lib/textUtils';
+import { getWordSetIds, wordBelongsToSet, normalizeWordPos, withWordMemberships } from '@/lib/wordMembership';
 
 export type NavTab = 'home' | 'vocab' | 'history' | 'profile';
 
@@ -64,14 +69,14 @@ interface VocuContextType {
     id: string,
     data: { title?: string; color?: string; icon?: SetIconKey; belowDivider?: boolean; pinned?: boolean; parentId?: string }
   ) => void;
-  deleteWordSet: (id: string) => void;
+  deleteWordSet: (id: string) => Promise<boolean>;
   splitWordSet: (setId: string, chunkSize?: number) => number;
   reorderWordSet: (draggedId: string, targetId: string | null, targetBelowDivider: boolean) => void;
 
   // WordItem CRUD & Batch Import
   addWord: (data: { setId: string; term: string; pos: string; definition: string }) => WordItem;
   updateWord: (id: string, data: { term: string; pos: string; definition: string }) => void;
-  deleteWord: (id: string) => void;
+  deleteWord: (id: string, setId: string) => Promise<boolean>;
   batchImportWords: (
     setId: string,
     items: Array<{ term: string; pos: string; definition: string }>
@@ -94,15 +99,16 @@ interface VocuContextType {
   ) => void;
 
   // MCP / Custom Quiz Ingestion
-  addCustomQuizItem: (item: QuizItem) => void;
-  addCustomQuizItems: (items: QuizItem[]) => void;
+  addCustomQuizItem: (item: QuizItem) => Promise<boolean>;
+  addCustomQuizItems: (items: QuizItem[]) => Promise<boolean>;
 
   // Settings & Data Backup
   updateSettings: (patch: Partial<UserSettings>) => void;
-  exportBackupJson: () => string;
-  importBackupJson: (jsonStr: string) => { success: boolean; message: string };
+  exportBackupJson: () => Promise<string>;
+  importBackupJson: (jsonStr: string) => Promise<{ success: boolean; message: string }>;
   resetToDemoData: () => void;
   isCloudReady: boolean;
+  workspaceSyncError: string | null;
 }
 
 const STORAGE_KEYS = {
@@ -128,6 +134,8 @@ function readStorage<T>(key: string, fallback: T): T {
 
 export function VocuProvider({ children }: { children: React.ReactNode }) {
   const [workspaceReady, setWorkspaceReady] = useState(false);
+  const [workspaceWordsReady, setWorkspaceWordsReady] = useState(false);
+  const [workspaceSyncError, setWorkspaceSyncError] = useState<string | null>(null);
   const [quizzesReady, setQuizzesReady] = useState(false);
   const [activeTab, setActiveTabState] = useState<NavTab>('home');
 
@@ -147,7 +155,18 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     ...INITIAL_USER_SETTINGS,
     ...readStorage(STORAGE_KEYS.SETTINGS, INITIAL_USER_SETTINGS),
   }));
-  const [recentSetId, setRecentSetId] = useState<string>('');
+  const [recentSetId, setRecentSetId] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      // RECENT_SET is stored as a raw string (unlike the JSON-serialized keys).
+      return localStorage.getItem(STORAGE_KEYS.RECENT_SET) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [quizLoadRetryToken, setQuizLoadRetryToken] = useState(0);
+  const [workspaceRetryToken, setWorkspaceRetryToken] = useState(0);
+  const [workspaceLoadRetryToken, setWorkspaceLoadRetryToken] = useState(0);
 
   const [activeQuiz, setActiveQuiz] = useState<ActiveQuizConfig | null>(null);
   const isHydrated = true;
@@ -166,6 +185,18 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     return () => clearTimeout(t);
   }, [wordSets, practiceLogs, settings, recentSetId, isHydrated]);
 
+  // A persisted recent set can outlive its deletion or merge. Clear stale IDs once
+  // the authoritative workspace set list has finished loading.
+  // This effect synchronizes persisted selection with the authoritative remote set list.
+  /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    if (!workspaceReady || !recentSetId) return;
+    if (!wordSets.some((set) => set.id === recentSetId)) {
+      setRecentSetId('');
+    }
+  }, [workspaceReady, wordSets, recentSetId]);
+  /* eslint-enable react-hooks/set-state-in-effect */
+
   useEffect(() => {
     if (!isHydrated) return;
     const t = setTimeout(() => {
@@ -183,15 +214,21 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   // Load from Cloud Firestore once on mount (saves 90%+ network traffic vs real-time onSnapshot)
   const isRemoteUpdateRef = React.useRef(false);
   const immediateSaveRef = React.useRef(false);
+  // Serialize workspace writes: an older in-flight snapshot must never finish after a newer save.
+  const workspaceSaveQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+  // Last confirmed cloud snapshot is the baseline for safe field-level merging.
+  const persistedWorkspaceRef = React.useRef<VocuWorkspaceDoc | null>(null);
   const hasMountedRef = React.useRef(false);
   // 雲端載入完成前使用者對單字集的修改（例如移到分界線下），載入後需套回，避免被雲端舊資料蓋掉而「彈回去」
   const workspaceReadyRef = React.useRef(false);
+  const workspaceWordsReadyRef = React.useRef(false);
+  const autoDedupRef = React.useRef(false);
   const pendingSetEditsRef = React.useRef<Record<string, Partial<WordSet>>>({});
 
   useEffect(() => {
     let active = true;
     const p1 = loadWorkspaceMetaFromFirestore();
-    p1.finally(() => {
+    p1.then((remoteMeta) => {
       workspaceReadyRef.current = true;
       setWorkspaceReady(true);
       // 讓首頁單字集與當前題庫先吃滿頻寬，300ms 後再於背景拉取 2 萬多筆單字
@@ -199,12 +236,46 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         loadWordsFromBuckets()
           .then((bucketWords) => {
-            if (!active || !bucketWords) return;
-            isRemoteUpdateRef.current = true;
-            setWords(bucketWords);
+            if (!active) return;
+            if (bucketWords === null) {
+              throw new Error('Firestore 未能讀取單字分桶');
+            }
+            const baselineWords = bucketWords.length > 0
+              ? bucketWords
+              : Array.isArray(remoteMeta?.words) ? remoteMeta.words : [];
+            persistedWorkspaceRef.current = remoteMeta
+              ? { ...remoteMeta, words: baselineWords }
+              : null;
+            workspaceWordsReadyRef.current = true;
+            setWorkspaceWordsReady(true);
+            if (bucketWords.length > 0 || Array.isArray(remoteMeta?.words)) {
+              isRemoteUpdateRef.current = true;
+              if (bucketWords.length > 0) {
+                setWords(bucketWords);
+              } else if (Array.isArray(remoteMeta?.words)) {
+                // No bucket documents can mean a legacy main-document workspace.
+                setWords(remoteMeta.words);
+              }
+              setTimeout(() => {
+                isRemoteUpdateRef.current = false;
+              }, 100);
+            }
+            // If no workspace document and no buckets exist, retain local data.
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (!active) return;
+            workspaceWordsReadyRef.current = false;
+            setWorkspaceWordsReady(false);
+            const message = err instanceof Error ? err.message : String(err);
+            setWorkspaceSyncError(`單字資料載入失敗；已暫停自動儲存以保護雲端資料，網路恢復後會重試：${message}`);
+            console.error('Vocu 單字分桶載入失敗：', err);
+          });
       }, 300);
+    }, (err) => {
+      if (!active) return;
+      const message = err instanceof Error ? err.message : String(err);
+      setWorkspaceSyncError(`雲端工作區載入失敗；已暫停自動寫入以保護雲端資料，網路恢復後會重試：${message}`);
+      console.error('Vocu 初始工作區載入失敗：', err);
     });
     p1.then((remote) => {
       if (!active || !remote) return;
@@ -367,21 +438,45 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
           return Array.from(map.values());
         });
 
-        // 自動將主文件內的舊題庫遷移至 quizzes 子集合，釋放主文件 1MB 空間
+        // 自動將主文件內的舊題庫遷移至 quizzes 子集合，釋放主文件 1MB 空間。
+        // 固定使用載入這批舊題庫時的 workspace revision，避免把過期快照覆蓋到較新的 bucket。
         if (typedQuizzes.length > 0) {
-          saveMcpQuizzesToSubcollection(typedQuizzes).then((res) => {
-            if (res.ok) {
-              saveWorkspaceToFirestore({
-                wordSets: Array.isArray(remote.wordSets) ? remote.wordSets : wordSets,
-                words: Array.isArray(remote.words) ? remote.words : words,
-                practiceLogs: Array.isArray(remote.practiceLogs)
-                  ? remote.practiceLogs
-                  : practiceLogs,
-                quizBank: [],
-                settings: remote.settings || settings,
-                updatedAt: new Date().toISOString(),
-              });
+          const sourceQuizSnapshots = new Map(
+            remote.quizBank.map((quiz) => [quiz.id, JSON.stringify(quiz)])
+          );
+          saveMcpQuizzesToSubcollection(
+            typedQuizzes,
+            true,
+            remote.updatedAt || null
+          ).then(async (res) => {
+            if (!res.ok) {
+              console.error('Vocu 舊題庫遷移未完成，保留主文件資料供下次重試：', res.error);
+              return;
             }
+
+            // 只移除仍與本次遷移來源完全相同的題目。
+            // 遷移期間新增或更新的同 ID 題目也必須保留，不能整批清空 quizBank。
+            const cleanup = await updateWorkspaceTransaction((current) => {
+              if (!current) return { error: '找不到工作區資料，無法完成舊題庫遷移。' };
+              const currentQuizBank = Array.isArray(current.quizBank) ? current.quizBank : [];
+              const remainingQuizBank = currentQuizBank.filter((quiz) => {
+                const sourceSnapshot = sourceQuizSnapshots.get(quiz.id);
+                return sourceSnapshot === undefined || JSON.stringify(quiz) !== sourceSnapshot;
+              });
+              return {
+                next: {
+                  ...current,
+                  quizBank: remainingQuizBank,
+                  updatedAt: new Date().toISOString(),
+                },
+                result: undefined,
+              };
+            });
+            if (!cleanup.ok) {
+              console.error('Vocu 舊題庫已寫入子集合，但主文件清理未完成，保留資料供安全重試：', cleanup.error);
+            }
+          }).catch((err) => {
+            console.error('Vocu 舊題庫遷移發生未預期錯誤，主文件資料已保留：', err);
           });
         }
       }
@@ -389,16 +484,22 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       setTimeout(() => {
         isRemoteUpdateRef.current = false;
       }, 100);
+    }, (err) => {
+      if (!active) return;
+      const message = err instanceof Error ? err.message : String(err);
+      setWorkspaceSyncError(`雲端資料處理失敗：${message}`);
+      console.error('Vocu 初始工作區資料處理失敗：', err);
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [workspaceLoadRetryToken]);
 
   // 切回 App 畫面時自動同步雲端（節流 5 秒），讓 MCP 新增的單字集與單字不用手動重整就能馬上看到
-  const lastVisibilitySyncRef = React.useRef<number>(Date.now());
+  const lastVisibilitySyncRef = React.useRef<number>(0);
   useEffect(() => {
     if (typeof document === 'undefined') return;
+    lastVisibilitySyncRef.current = Date.now();
     let active = true;
     const onVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return;
@@ -408,6 +509,9 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       lastVisibilitySyncRef.current = now;
       loadWorkspaceFromFirestore().then((remote) => {
         if (!active || !remote) return;
+        // The refresh becomes the new local diff baseline. This lets subsequent
+        // local edits/deletions apply to records first discovered from another client.
+        persistedWorkspaceRef.current = remote;
         isRemoteUpdateRef.current = true;
         if (Array.isArray(remote.wordSets)) setWordSets(remote.wordSets);
         if (Array.isArray(remote.words)) setWords(remote.words);
@@ -429,11 +533,23 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!workspaceReady) return;
     let active = true;
+    let requestSettled = false;
 
-    const activeSetId = recentSetId;
-    const targetSets = activeSetId
-      ? wordSets.filter((s) => s.id === activeSetId)
-      : [];
+    const activeSetIds = new Set<string>();
+    if (activeQuiz?.setId === 'all') {
+      wordSets.forEach((s) => activeSetIds.add(s.id));
+    } else if (activeQuiz) {
+      if (activeQuiz.setId) activeSetIds.add(activeQuiz.setId);
+      (activeQuiz.setIds || []).forEach((id) => activeSetIds.add(id));
+    } else if (recentSetId) {
+      activeSetIds.add(recentSetId);
+    }
+
+    // QuizModal also includes a selected set's direct child sets when building
+    // a session, so load those sets' persisted quizzes before marking ready.
+    const targetSets = wordSets.filter(
+      (s) => activeSetIds.has(s.id) || (s.parentId ? activeSetIds.has(s.parentId) : false)
+    );
 
     const setsToFetch = targetSets.filter((s) => !loadedQuizSetIdsRef.current.has(s.id));
     if (setsToFetch.length === 0) {
@@ -658,48 +774,116 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       setTimeout(() => {
         isRemoteUpdateRef.current = false;
       }, 100);
+    }).catch((err) => {
+      if (!active) return;
+      // Do not permanently mark a set as loaded when Firestore failed.
+      // A later dependency change can retry the load instead of silently
+      // treating a network/permission error as an empty quiz set.
+      setsToFetch.forEach((s) => loadedQuizSetIdsRef.current.delete(s.id));
+      console.error('載入單字集題庫失敗，之後可重試：', err);
     }).finally(() => {
+      requestSettled = true;
       clearTimeout(fallbackTimer);
       if (active) setQuizzesReady(true);
     });
     return () => {
       active = false;
       clearTimeout(fallbackTimer);
+      // If this effect is cancelled while Firestore is still loading, do not
+      // leave its set IDs marked as loaded; the next effect must retry them.
+      if (!requestSettled) {
+        setsToFetch.forEach((s) => loadedQuizSetIdsRef.current.delete(s.id));
+      }
     };
-  }, [workspaceReady, wordSets, recentSetId]);
+  }, [workspaceReady, wordSets, recentSetId, activeQuiz, quizLoadRetryToken]);
 
   useEffect(() => {
     if (!hasMountedRef.current) {
       hasMountedRef.current = true;
       return;
     }
-    if (!workspaceReadyRef.current) return;
-    if (immediateSaveRef.current) {
-      immediateSaveRef.current = false;
-      saveWorkspaceToFirestore({
-        wordSets,
-        words,
-        practiceLogs,
-        quizBank: [],
-        settings,
-        updatedAt: new Date().toISOString(),
-      });
-      return;
-    }
-    if (isRemoteUpdateRef.current) return;
+    // Do not persist local/default words until the authoritative cloud buckets have loaded.
+    if (
+      !workspaceReadyRef.current ||
+      !workspaceWordsReady ||
+      !workspaceWordsReadyRef.current ||
+      isRemoteUpdateRef.current
+    ) return;
 
-    const timer = setTimeout(() => {
-      saveWorkspaceToFirestore({
-        wordSets,
-        words,
-        practiceLogs,
-        quizBank: [],
-        settings,
-        updatedAt: new Date().toISOString(),
-      });
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [wordSets, words, practiceLogs, settings]);
+    const snapshot = {
+      wordSets,
+      words,
+      practiceLogs,
+      quizBank: [],
+      settings,
+      updatedAt: new Date().toISOString(),
+    };
+    const initialDelay = immediateSaveRef.current ? 0 : 1500;
+    immediateSaveRef.current = false;
+
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+    const retryDelays = [2000, 5000, 10000];
+
+    const persist = async () => {
+      if (!active) return;
+      try {
+        // Queue writes in order. If this effect becomes stale while waiting, skip its snapshot.
+        const saveTask = workspaceSaveQueueRef.current
+          .catch(() => undefined)
+          .then(async () => {
+            if (!active) return null;
+            return saveWorkspaceToFirestore(snapshot, persistedWorkspaceRef.current);
+          });
+        workspaceSaveQueueRef.current = saveTask.then(() => undefined, () => undefined);
+        const result = await saveTask;
+        if (!active) return;
+        if (result?.ok) {
+          persistedWorkspaceRef.current = snapshot;
+          setWorkspaceSyncError(null);
+          return;
+        }
+        throw new Error(result?.error || 'Firestore save failed');
+      } catch (err) {
+        if (!active) return;
+        const message = err instanceof Error ? err.message : String(err);
+        if (attempt < retryDelays.length) {
+          const delay = retryDelays[attempt++];
+          setWorkspaceSyncError(`雲端同步失敗，將於 ${Math.round(delay / 1000)} 秒後自動重試：${message}`);
+          timer = setTimeout(persist, delay);
+        } else {
+          setWorkspaceSyncError(`雲端同步仍未成功，請確認網路或 Firestore 權限：${message}`);
+          console.error('Vocu 工作區雲端同步失敗，已達重試上限：', err);
+        }
+      }
+    };
+
+    timer = setTimeout(persist, initialDelay);
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [wordSets, words, practiceLogs, settings, workspaceWordsReady, workspaceRetryToken]);
+
+  // Retry the latest in-memory workspace when connectivity returns or the app becomes visible.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const retryLatestWorkspace = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!workspaceReadyRef.current || !workspaceWordsReadyRef.current) {
+        setWorkspaceLoadRetryToken((value) => value + 1);
+        return;
+      }
+      setWorkspaceRetryToken((value) => value + 1);
+    };
+    window.addEventListener('online', retryLatestWorkspace);
+    document.addEventListener('visibilitychange', retryLatestWorkspace);
+    return () => {
+      window.removeEventListener('online', retryLatestWorkspace);
+      document.removeEventListener('visibilitychange', retryLatestWorkspace);
+    };
+  }, []);
 
   const activeTabRef = React.useRef<NavTab>(activeTab);
   useEffect(() => {
@@ -732,9 +916,14 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const startQuiz = useCallback((config: ActiveQuizConfig) => {
+    // Prevent QuizModal from building a session from stale/incomplete quiz data.
+    // The loader below will mark readiness again after the selected set is checked.
+    setQuizzesReady(false);
     if (config.setId !== 'all') {
       setRecentSetId(config.setId);
     }
+    // Re-run the loader when the user retries the same set after a failed read.
+    setQuizLoadRetryToken((value) => value + 1);
     setActiveQuiz(config);
     if (typeof window !== 'undefined') {
       window.history.pushState({ vocu: true, tab: activeTabRef.current, quiz: true }, '');
@@ -801,7 +990,15 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const deleteWordSet = useCallback((id: string) => {
+  const deleteWordSet = useCallback(async (id: string): Promise<boolean> => {
+    // Delete persisted quizzes first. If Firestore rejects the operation, keep
+    // the local word set intact so the UI cannot report a false success.
+    const quizDeleteRes = await deleteQuizzesBySetId(id);
+    if (!quizDeleteRes.ok) {
+      console.error('刪除單字集題庫失敗：', quizDeleteRes.error);
+      return false;
+    }
+
     setWordSets((prev) => {
       const remaining = prev
         .filter((s) => s.id !== id)
@@ -809,17 +1006,21 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       setRecentSetId((curr) => (curr === id ? remaining[0]?.id || '' : curr));
       return remaining;
     });
-    setWords((prev) => prev.filter((w) => w.setId !== id));
-    setPracticeLogs((prev) => prev.filter((l) => l.setId !== id));
+    setWords((prev) => prev.flatMap((word) => {
+      if (!wordBelongsToSet(word, id)) return [word];
+      const remainingSetIds = getWordSetIds(word).filter((setId) => setId !== id);
+      return remainingSetIds.length > 0 ? [withWordMemberships(word, remainingSetIds)] : [];
+    }));
+    // Keep practice logs as immutable history and as the source for question de-duplication.
     setQuizBank((prev) => prev.filter((q) => q.setId !== id));
-    deleteQuizzesBySetId(id);
+    return true;
   }, []);
 
   const splitWordSet = useCallback(
     (setId: string, chunkSize = 200): number => {
       const parent = wordSets.find((s) => s.id === setId);
       if (!parent) return 0;
-      const setWordsList = words.filter((w) => w.setId === setId);
+      const setWordsList = words.filter((w) => wordBelongsToSet(w, setId));
       const size = Math.max(10, Math.floor(chunkSize));
       if (setWordsList.length <= size) return 0;
 
@@ -847,7 +1048,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       setWords((prev) =>
         prev.map((w) => {
           const target = wordToNewSet.get(w.id);
-          return target ? { ...w, setId: target } : w;
+          return target ? withWordMemberships(w, [...getWordSetIds(w).filter((id) => id !== setId), target]) : w;
         })
       );
       return newSets.length;
@@ -889,11 +1090,24 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
 
   const addWord = useCallback(
     (data: { setId: string; term: string; pos: string; definition: string }): WordItem => {
+      const term = data.term.trim();
+      const pos = data.pos.trim() || 'n.';
+      const keys = new Set(getCanonicalPhraseKeys(term));
+      const existing = words.find((word) =>
+        normalizeWordPos(word.pos) === normalizeWordPos(pos) &&
+        getCanonicalPhraseKeys(word.term).some((key) => keys.has(key))
+      );
+      if (existing) {
+        const updated = { ...existing, setIds: Array.from(new Set([...getWordSetIds(existing), data.setId])) };
+        setWords((prev) => prev.map((word) => word.id === existing.id ? updated : word));
+        return updated;
+      }
       const newWord: WordItem = {
         id: `w-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         setId: data.setId,
-        term: data.term.trim(),
-        pos: data.pos.trim() || 'n.',
+        setIds: [data.setId],
+        term,
+        pos,
         definition: toTraditionalTW(data.definition.trim()),
         wrongCount: 0,
         consecutiveCorrect: 0,
@@ -902,32 +1116,109 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       setWords((prev) => [newWord, ...prev]);
       return newWord;
     },
-    []
+    [words]
   );
 
   const updateWord = useCallback(
     (id: string, data: { term: string; pos: string; definition: string }) => {
-      setWords((prev) =>
-        prev.map((w) =>
-          w.id === id
-            ? {
-                ...w,
-                term: data.term.trim(),
-                pos: data.pos.trim() || 'n.',
-                definition: toTraditionalTW(data.definition.trim()),
-              }
-            : w
-        )
+      const current = words.find((word) => word.id === id);
+      if (!current) return;
+      const term = data.term.trim();
+      const pos = data.pos.trim() || 'n.';
+      const keys = new Set(getCanonicalPhraseKeys(term));
+      const duplicate = words.find((word) =>
+        word.id !== id &&
+        normalizeWordPos(word.pos) === normalizeWordPos(pos) &&
+        getCanonicalPhraseKeys(word.term).some((key) => keys.has(key))
       );
+      const updated: WordItem = {
+        ...current,
+        term,
+        pos,
+        definition: toTraditionalTW(data.definition.trim()),
+        ...(duplicate ? {
+          setIds: Array.from(new Set([...getWordSetIds(current), ...getWordSetIds(duplicate)])),
+          wrongCount: Math.max(current.wrongCount || 0, duplicate.wrongCount || 0),
+          consecutiveCorrect: Math.max(current.consecutiveCorrect || 0, duplicate.consecutiveCorrect || 0),
+          lastSeenAt: [current.lastSeenAt, duplicate.lastSeenAt].filter(Boolean).sort().at(-1) || null,
+          definition: toTraditionalTW(data.definition.trim()) || duplicate.definition,
+        } : {}),
+      };
+      setWords((prev) => prev.filter((word) => !duplicate || word.id !== duplicate.id)
+        .map((word) => word.id === id ? updated : word));
+      if (duplicate) {
+        const remapQuiz = (quiz: QuizItem): QuizItem => quiz.type === 'word_bank_cloze'
+          ? {
+              ...quiz,
+              options: (quiz.options || []).map((entry) => entry.wordId === duplicate.id ? { ...entry, wordId: id } : entry),
+              answers: (quiz.answers || []).map((entry) => entry.wordId === duplicate.id ? { ...entry, wordId: id } : entry),
+            }
+          : ('wordId' in quiz && quiz.wordId === duplicate.id ? { ...quiz, wordId: id } : quiz);
+        setPracticeLogs((prev) => prev.map((log) => log.wordId === duplicate.id ? { ...log, wordId: id } : log));
+        setQuizBank((prev) => prev.map(remapQuiz));
+        void loadMcpQuizzesFromSubcollection(true).then(async (persisted) => {
+          const changed = persisted.filter((quiz) => quiz.type === 'word_bank_cloze'
+            ? [...(quiz.options || []), ...(quiz.answers || [])].some((entry) => entry.wordId === duplicate.id)
+            : ('wordId' in quiz && quiz.wordId === duplicate.id));
+          if (changed.length > 0) {
+            const saveRes = await saveMcpQuizzesToSubcollection(changed.map(remapQuiz));
+            if (!saveRes.ok) console.error('編輯單字時合併重複記錄，題庫引用同步失敗：', saveRes.error);
+          }
+        }).catch((error) => console.error('編輯單字時讀取題庫引用失敗：', error));
+      }
     },
-    []
+    [words]
   );
 
-  const deleteWord = useCallback((id: string) => {
-    setWords((prev) => prev.filter((w) => w.id !== id));
-    setPracticeLogs((prev) => prev.filter((l) => l.wordId !== id));
-    setQuizBank((prev) => prev.filter((q) => !('wordId' in q) || q.wordId !== id));
-  }, []);
+  const deleteWord = useCallback(async (id: string, setId: string): Promise<boolean> => {
+    const targetWord = words.find((word) => word.id === id);
+    if (!targetWord || !wordBelongsToSet(targetWord, setId)) return false;
+    const memberships = getWordSetIds(targetWord);
+
+    const targetTerm = targetWord.term.trim().toLowerCase();
+    const referencesTargetWord = (quiz: QuizItem): boolean => {
+      if ('wordId' in quiz && quiz.wordId === id) return true;
+      if (quiz.type === 'word_bank_cloze' &&
+          [...(quiz.options || []), ...(quiz.answers || [])].some((reference) => reference.wordId === id)) return true;
+      if (quiz.setId !== setId) return false;
+      if ('targetTerm' in quiz && String(quiz.targetTerm || '').trim().toLowerCase() === targetTerm) return true;
+      if (quiz.type === 'word_bank_cloze') {
+        return [...(quiz.options || []), ...(quiz.answers || [])].some(
+          (reference) => reference.term.trim().toLowerCase() === targetTerm
+        );
+      }
+      return false;
+    };
+
+    if (memberships.length > 1) {
+      const persistedQuizzes = await loadMcpQuizzesFromSubcollection(true);
+      const relatedQuizzes = persistedQuizzes.filter((quiz) =>
+        quiz.setId === setId && referencesTargetWord(quiz)
+      );
+      if (relatedQuizzes.length > 0) {
+        const deleteRes = await deleteMcpQuizzesFromSubcollection(relatedQuizzes.map((quiz) => quiz.id));
+        if (!deleteRes.ok) {
+          console.error('解除單字集關聯時清理題庫失敗：', deleteRes.error);
+          return false;
+        }
+      }
+      setWords((prev) => prev.map((word) => word.id === id
+        ? withWordMemberships(word, getWordSetIds(word).filter((membershipId) => membershipId !== setId))
+        : word
+      ));
+      setQuizBank((prev) => prev.filter((quiz) => !(quiz.setId === setId && referencesTargetWord(quiz))));
+      return true;
+    }
+
+    const deleteRes = await deleteWordsWithQuizCleanup({ wordIds: [id] });
+    if (!deleteRes.ok) {
+      console.error('刪除單字及關聯題庫失敗：', deleteRes.error);
+      return false;
+    }
+    setWords((prev) => prev.filter((word) => word.id !== id));
+    setQuizBank((prev) => prev.filter((quiz) => !referencesTargetWord(quiz)));
+    return true;
+  }, [words]);
 
   const batchImportWords = useCallback(
     (setId: string, items: Array<{ term: string; pos: string; definition: string }>): number => {
@@ -938,36 +1229,41 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       let addedCount = 0;
 
       setWords((prev) => {
-        const existingKeys = new Set<string>();
-        for (const w of prev) {
-          if (w.setId !== setId) continue;
-          for (const k of getCanonicalPhraseKeys(w.term)) existingKeys.add(k);
-        }
-
+        const next = [...prev];
         const created: WordItem[] = [];
         valid.forEach((item, idx) => {
           const cleanTerm = item.term.trim();
-          const keys = getCanonicalPhraseKeys(cleanTerm);
-          if (keys.some((k) => existingKeys.has(k))) return;
-          for (const k of keys) existingKeys.add(k);
-          created.push({
+          const cleanPos = item.pos.trim() || 'n.';
+          const keys = new Set(getCanonicalPhraseKeys(cleanTerm));
+          const existingIndex = next.findIndex((word) =>
+            normalizeWordPos(word.pos) === normalizeWordPos(cleanPos) &&
+            getCanonicalPhraseKeys(word.term).some((key) => keys.has(key))
+          );
+          if (existingIndex >= 0) {
+            const existing = next[existingIndex];
+            const memberships = getWordSetIds(existing);
+            if (!memberships.includes(setId)) {
+              next[existingIndex] = { ...existing, setIds: [...memberships, setId] };
+            }
+            return;
+          }
+          const createdWord: WordItem = {
             id: `w-batch-${nowTs}-${idx}`,
             setId,
+            setIds: [setId],
             term: cleanTerm,
-            pos: item.pos.trim() || 'n.',
+            pos: cleanPos,
             definition: sanitizeDefinition(item.definition),
             wrongCount: 0,
             consecutiveCorrect: 0,
             lastSeenAt: null,
-          });
+          };
+          created.push(createdWord);
+          next.push(createdWord);
         });
-
         addedCount = created.length;
-        if (created.length > 0) {
-          immediateSaveRef.current = true;
-          return [...prev, ...created];
-        }
-        return prev;
+        if (next.some((word, index) => word !== prev[index])) immediateSaveRef.current = true;
+        return next;
       });
 
       return addedCount;
@@ -976,37 +1272,101 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   );
 
   const deduplicateWords = useCallback(
-    (setId?: string): number => {
-      const seenBySet = new Map<string, Set<string>>();
+    (_setId?: string): number => {
+      const seen = new Map<string, WordItem>();
       const removeIds = new Set<string>();
-      for (const w of words) {
-        if (setId && w.setId !== setId) continue;
-        let seen = seenBySet.get(w.setId);
-        if (!seen) {
-          seen = new Set<string>();
-          seenBySet.set(w.setId, seen);
-        }
-        const keys = getCanonicalPhraseKeys(w.term);
-        if (keys.length > 0 && keys.some((k) => seen!.has(k))) {
-          removeIds.add(w.id);
+      const idRemap = new Map<string, string>();
+      const mergedById = new Map<string, WordItem>();
+      for (const word of words) {
+        const keys = getCanonicalPhraseKeys(word.term);
+        if (keys.length === 0) continue;
+        const posKey = normalizeWordPos(word.pos);
+        const canonical = keys
+          .map((key) => seen.get(`${posKey}::${key}`))
+          .find((candidate) => candidate && candidate.id !== word.id);
+        if (canonical) {
+          const current = mergedById.get(canonical.id) || canonical;
+          const memberships = Array.from(new Set([...getWordSetIds(current), ...getWordSetIds(word)]));
+          mergedById.set(canonical.id, {
+            ...current,
+            setIds: memberships,
+            definition: current.definition?.trim() ? current.definition : word.definition,
+            wrongCount: Math.max(current.wrongCount || 0, word.wrongCount || 0),
+            consecutiveCorrect: Math.max(current.consecutiveCorrect || 0, word.consecutiveCorrect || 0),
+            lastSeenAt: [current.lastSeenAt, word.lastSeenAt].filter(Boolean).sort().at(-1) || null,
+          });
+          removeIds.add(word.id);
+          idRemap.set(word.id, canonical.id);
           continue;
         }
-        for (const k of keys) seen.add(k);
+        for (const key of keys) seen.set(`${posKey}::${key}`, word);
       }
-      // 順便修復被污染的釋義（混入其他單字條目）
-      setWords((prev) =>
-        prev
-          .filter((w) => !removeIds.has(w.id))
-          .map((w) => {
-            if (setId && w.setId !== setId) return w;
-            const d = sanitizeDefinition(w.definition || '');
-            return d && d !== w.definition ? { ...w, definition: d } : w;
-          })
-      );
+
+      if (removeIds.size > 0) {
+        const remapId = (id: string) => {
+          let next = id;
+          const visited = new Set<string>();
+          while (idRemap.has(next) && !visited.has(next)) {
+            visited.add(next);
+            next = idRemap.get(next)!;
+          }
+          return next;
+        };
+        const remapQuiz = (quiz: QuizItem): QuizItem => {
+          if (quiz.type === 'word_bank_cloze') {
+            return {
+              ...quiz,
+              options: (quiz.options || []).map((entry) =>
+                entry.wordId ? { ...entry, wordId: remapId(entry.wordId) } : entry
+              ),
+              answers: (quiz.answers || []).map((entry) =>
+                entry.wordId ? { ...entry, wordId: remapId(entry.wordId) } : entry
+              ),
+            };
+          }
+          return 'wordId' in quiz && quiz.wordId
+            ? { ...quiz, wordId: remapId(quiz.wordId) }
+            : quiz;
+        };
+        setPracticeLogs((prev) => prev.map((log) => {
+          const nextId = remapId(log.wordId);
+          return nextId === log.wordId ? log : { ...log, wordId: nextId };
+        }));
+        setQuizBank((prev) => prev.map(remapQuiz));
+        void loadMcpQuizzesFromSubcollection(true).then(async (persisted) => {
+          const changed = persisted.filter((quiz) => {
+            if (quiz.type === 'word_bank_cloze') {
+              return [...(quiz.options || []), ...(quiz.answers || [])].some(
+                (entry) => Boolean(entry.wordId && idRemap.has(entry.wordId))
+              );
+            }
+            return Boolean('wordId' in quiz && quiz.wordId && idRemap.has(quiz.wordId));
+          });
+          if (changed.length > 0) {
+            const saveRes = await saveMcpQuizzesToSubcollection(changed.map(remapQuiz));
+            if (!saveRes.ok) console.error('合併重複單字後同步題庫引用失敗：', saveRes.error);
+          }
+        }).catch((error) => console.error('讀取題庫以更新單字引用失敗：', error));
+      }
+
+      setWords((prev) => prev.filter((word) => !removeIds.has(word.id)).map((word) => {
+        const merged = mergedById.get(word.id);
+        const source = merged || word;
+        const definition = sanitizeDefinition(source.definition || '');
+        return merged || (definition && definition !== word.definition)
+          ? { ...source, ...(definition ? { definition } : {}) }
+          : word;
+      }));
       return removeIds.size;
     },
     [words]
   );
+
+  useEffect(() => {
+    if (!workspaceWordsReady || autoDedupRef.current) return;
+    autoDedupRef.current = true;
+    deduplicateWords();
+  }, [workspaceWordsReady, deduplicateWords]);
 
   const recordQuizSubmission = useCallback(
     (
@@ -1026,8 +1386,15 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       immediateSaveRef.current = true;
       const nowIso = new Date().toISOString();
 
+      // A submission can happen several times within the same millisecond
+      // (especially in feed mode). Include a per-submission unique token so
+      // PracticeLog IDs never collide and overwrite one another during sync.
+      const submissionId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const newLogs: PracticeLog[] = entries.map((entry, idx) => ({
-        id: `log-${Date.now()}-${idx}`,
+        id: `log-${submissionId}-${idx}`,
         wordId: entry.wordId,
         setId: entry.setId,
         questionType: entry.questionType,
@@ -1043,37 +1410,69 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       immediateSaveRef.current = true;
       setPracticeLogs((prev) => [...newLogs, ...prev]);
 
-      // 同步更新每個單字在 WordItem 的 wrongCount, consecutiveCorrect, lastSeenAt
-      const resultByWordId = new Map<string, boolean>();
-      entries.forEach((e) => {
-        resultByWordId.set(e.wordId, e.isCorrect);
+      // Preserve every attempt when a batch contains the same word more than
+      // once. Collapsing to one boolean would silently discard earlier results.
+      const resultsByWordId = new Map<string, boolean[]>();
+      entries.forEach((entry) => {
+        if (!entry.wordId) return;
+        const outcomes = resultsByWordId.get(entry.wordId) || [];
+        outcomes.push(entry.isCorrect);
+        resultsByWordId.set(entry.wordId, outcomes);
       });
 
       setWords((prev) =>
-        prev.map((w) => {
-          if (!resultByWordId.has(w.id)) return w;
-          const isCorrect = resultByWordId.get(w.id)!;
-          return {
-            ...w,
-            wrongCount: isCorrect ? w.wrongCount : w.wrongCount + 1,
-            consecutiveCorrect: isCorrect ? w.consecutiveCorrect + 1 : 0,
-            lastSeenAt: nowIso,
-          };
+        prev.map((word) => {
+          const outcomes = resultsByWordId.get(word.id);
+          if (!outcomes) return word;
+
+          let wrongCount = word.wrongCount;
+          let consecutiveCorrect = word.consecutiveCorrect;
+          for (const isCorrect of outcomes) {
+            if (isCorrect) {
+              consecutiveCorrect += 1;
+            } else {
+              wrongCount += 1;
+              consecutiveCorrect = 0;
+            }
+          }
+
+          return { ...word, wrongCount, consecutiveCorrect, lastSeenAt: nowIso };
         })
       );
     },
     []
   );
 
-  const addCustomQuizItem = useCallback((item: QuizItem) => {
-    setQuizBank((prev) => [item, ...prev]);
-    saveMcpQuizzesToSubcollection([item]);
+  const addCustomQuizItem = useCallback(async (item: QuizItem): Promise<boolean> => {
+    try {
+      const result = await saveMcpQuizzesToSubcollection([item]);
+      if (!result.ok) {
+        console.error('新增題目儲存失敗，未更新本機題庫：', result.error);
+        return false;
+      }
+      setQuizBank((prev) => [item, ...prev.filter((existing) => existing.id !== item.id)]);
+      return true;
+    } catch (err) {
+      console.error('新增題目時發生未預期錯誤：', err);
+      return false;
+    }
   }, []);
 
-  const addCustomQuizItems = useCallback((items: QuizItem[]) => {
-    if (items.length === 0) return;
-    setQuizBank((prev) => [...items, ...prev]);
-    saveMcpQuizzesToSubcollection(items);
+  const addCustomQuizItems = useCallback(async (items: QuizItem[]): Promise<boolean> => {
+    if (items.length === 0) return true;
+    try {
+      const result = await saveMcpQuizzesToSubcollection(items);
+      if (!result.ok) {
+        console.error('批次新增題目儲存失敗，未更新本機題庫：', result.error);
+        return false;
+      }
+      const incomingIds = new Set(items.map((item) => item.id));
+      setQuizBank((prev) => [...items, ...prev.filter((existing) => !incomingIds.has(existing.id))]);
+      return true;
+    } catch (err) {
+      console.error('批次新增題目時發生未預期錯誤：', err);
+      return false;
+    }
   }, []);
 
   const updateSettings = useCallback((patch: Partial<UserSettings>) => {
@@ -1084,7 +1483,15 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
-  const exportBackupJson = useCallback(() => {
+  const exportBackupJson = useCallback(async () => {
+    // The in-memory quizBank is intentionally scoped to recently used sets.
+    // Read the complete persisted collection so a full backup never omits
+    // quizzes belonging to other word sets.
+    const persistedQuizzes = await loadMcpQuizzesFromSubcollection(true);
+    const allQuizzesById = new Map<string, QuizItem>();
+    quizBank.forEach((q) => allQuizzesById.set(q.id, q));
+    persistedQuizzes.forEach((q) => allQuizzesById.set(q.id, q));
+
     const payload = {
       app: 'Vocu Français',
       version: '1.0.0',
@@ -1092,40 +1499,289 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       wordSets,
       words,
       practiceLogs,
-      quizBank,
+      quizBank: Array.from(allQuizzesById.values()),
       settings,
     };
     return JSON.stringify(payload, null, 2);
   }, [wordSets, words, practiceLogs, quizBank, settings]);
 
   const importBackupJson = useCallback(
-    (jsonStr: string): { success: boolean; message: string } => {
+    async (jsonStr: string): Promise<{ success: boolean; message: string }> => {
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = JSON.parse(jsonStr);
-        if (!Array.isArray(parsed.wordSets) || !Array.isArray(parsed.words)) {
+        const parsedValue: unknown = JSON.parse(jsonStr);
+        if (!parsedValue || typeof parsedValue !== 'object' || Array.isArray(parsedValue)) {
           return {
             success: false,
-            message: 'JSON 格式不正確：缺少 wordSets 或 words 欄位',
+            message: 'JSON 格式不正確：備份內容必須是物件。',
           };
         }
-        setWordSets(parsed.wordSets);
-        setWords(parsed.words);
-        if (Array.isArray(parsed.practiceLogs)) setPracticeLogs(parsed.practiceLogs);
-        if (Array.isArray(parsed.quizBank)) setQuizBank(parsed.quizBank);
-        if (parsed.settings) setSettings({ ...INITIAL_USER_SETTINGS, ...parsed.settings });
-        if (parsed.wordSets[0]?.id) setRecentSetId(parsed.wordSets[0].id);
-        return {
-          success: true,
-          message: `成功匯入 ${parsed.wordSets.length} 個單字集、${parsed.words.length} 個單字與 ${parsed.practiceLogs?.length ?? 0} 筆作答記錄！`,
-        };
+        parsed = parsedValue as Record<string, unknown>;
       } catch {
         return {
           success: false,
           message: '無法解析 JSON 檔案，請確認檔案格式是否有效。',
         };
       }
+
+      if (!Array.isArray(parsed.wordSets) || !Array.isArray(parsed.words)) {
+        return {
+          success: false,
+          message: 'JSON 格式不正確：缺少 wordSets 或 words 欄位',
+        };
+      }
+      const importedWordSets = parsed.wordSets as WordSet[];
+      let importedWords = parsed.words as WordItem[];
+      // Validate identifiers and relationships before any cloud writes. Duplicate IDs
+      // can otherwise overwrite records in bucket storage without an obvious error.
+      const hasUniqueStringIds = (items: unknown[]): boolean => {
+        const ids = items.map((item) =>
+          item && typeof item === 'object'
+            ? (item as Record<string, unknown>).id
+            : undefined
+        );
+        return ids.every((id) => typeof id === 'string' && id.trim()) &&
+          new Set(ids as string[]).size === ids.length;
+      };
+      if (!hasUniqueStringIds(importedWordSets) || !hasUniqueStringIds(importedWords)) {
+        return {
+          success: false,
+          message: '備份資料含有空白或重複的單字集／單字 ID，為避免覆蓋資料，已取消匯入。',
+        };
+      }
+
+      const importedSetIds = new Set(
+        importedWordSets.map((set) => set.id)
+      );
+      const invalidSet = importedWordSets.find((set: unknown) => {
+        if (!set || typeof set !== 'object') return true;
+        const item = set as Record<string, unknown>;
+        if (typeof item.title !== 'string' || !item.title.trim()) return true;
+        return item.parentId !== undefined &&
+          (typeof item.parentId !== 'string' ||
+            item.parentId === item.id ||
+            !importedSetIds.has(item.parentId));
+      });
+      if (invalidSet) {
+        return {
+          success: false,
+          message: '備份中的單字集名稱或父子單字集關係不正確，已取消匯入。',
+        };
+      }
+
+      const invalidWord = importedWords.find((word: unknown) => {
+        if (!word || typeof word !== 'object') return true;
+        const item = word as Record<string, unknown>;
+        return typeof item.setId !== 'string' ||
+          !importedSetIds.has(item.setId) ||
+          typeof item.term !== 'string' ||
+          !item.term.trim();
+      });
+      if (invalidWord) {
+        return {
+          success: false,
+          message: '備份中有單字缺少有效的單字集或字詞內容，已取消匯入。',
+        };
+      }
+
+      // Normalize legacy membership data and collapse duplicate dictionary identities
+      // before writing the imported workspace. Keep the first ID as the canonical ID.
+      const importedWordIdRemap = new Map<string, string>();
+      const uniqueImportedWords: WordItem[] = [];
+      const importedIdentityMap = new Map<string, number>();
+      for (const rawWord of importedWords) {
+        const word: WordItem = {
+          ...rawWord,
+          setIds: getWordSetIds(rawWord),
+          pos: String(rawWord.pos || 'n.').trim() || 'n.',
+        };
+        const identityKeys = getCanonicalPhraseKeys(word.term).map(
+          (key) => `${normalizeWordPos(word.pos)}::${key}`
+        );
+        const existingIndex = identityKeys
+          .map((key) => importedIdentityMap.get(key))
+          .find((index) => index !== undefined);
+        if (existingIndex === undefined) {
+          const index = uniqueImportedWords.push(word) - 1;
+          identityKeys.forEach((key) => importedIdentityMap.set(key, index));
+          continue;
+        }
+        const existing = uniqueImportedWords[existingIndex];
+        uniqueImportedWords[existingIndex] = {
+          ...existing,
+          setIds: Array.from(new Set([...getWordSetIds(existing), ...getWordSetIds(word)])),
+          definition: existing.definition?.trim() ? existing.definition : word.definition,
+          wrongCount: Math.max(existing.wrongCount || 0, word.wrongCount || 0),
+          consecutiveCorrect: Math.max(existing.consecutiveCorrect || 0, word.consecutiveCorrect || 0),
+          lastSeenAt: [existing.lastSeenAt, word.lastSeenAt].filter(Boolean).sort().at(-1) || null,
+        };
+        importedWordIdRemap.set(word.id, existing.id);
+      }
+      importedWords = uniqueImportedWords;
+
+      if (parsed.quizBank !== undefined && !Array.isArray(parsed.quizBank)) {
+        return {
+          success: false,
+          message: 'JSON 格式不正確：quizBank 必須是陣列。',
+        };
+      }
+
+      let importedQuizzes: QuizItem[] | null = null;
+      let existingQuizzes: QuizItem[] = [];
+      if (Array.isArray(parsed.quizBank)) {
+        const validQuizzes: QuizItem[] = (parsed.quizBank as unknown[]).filter(
+          (q: unknown): q is QuizItem =>
+            Boolean(
+              q &&
+              typeof q === 'object' &&
+              typeof (q as Record<string, unknown>).id === 'string' &&
+              String((q as Record<string, unknown>).id).trim() &&
+              typeof (q as Record<string, unknown>).setId === 'string' &&
+              String((q as Record<string, unknown>).setId).trim()
+            )
+        );
+        if (validQuizzes.length !== (parsed.quizBank as unknown[]).length) {
+          return {
+            success: false,
+            message: '備份中的題庫包含缺少 id 或 setId 的題目，為避免遺失資料，已取消匯入。',
+          };
+        }
+        const quizIds = validQuizzes.map((q) => q.id);
+        if (new Set(quizIds).size !== quizIds.length) {
+          return {
+            success: false,
+            message: '備份題庫含有重複的題目 ID，為避免覆蓋題目，已取消匯入。',
+          };
+        }
+        const quizOutsideImportedSets = validQuizzes.find(
+          (q) => !importedSetIds.has(q.setId)
+        );
+        if (quizOutsideImportedSets) {
+          return {
+            success: false,
+            message: '備份題庫包含不存在於此次備份的單字集，已取消匯入。',
+          };
+        }
+        importedQuizzes = validQuizzes.map((quiz) => {
+          if (quiz.type === 'word_bank_cloze') {
+            return {
+              ...quiz,
+              options: (quiz.options || []).map((entry) => ({
+                ...entry,
+                wordId: importedWordIdRemap.get(entry.wordId) || entry.wordId,
+              })),
+              answers: (quiz.answers || []).map((entry) => ({
+                ...entry,
+                wordId: importedWordIdRemap.get(entry.wordId) || entry.wordId,
+              })),
+            };
+          }
+          return 'wordId' in quiz
+            ? { ...quiz, wordId: importedWordIdRemap.get(quiz.wordId) || quiz.wordId }
+            : quiz;
+        });
+
+        try {
+          existingQuizzes = await loadMcpQuizzesFromSubcollection(true);
+        } catch (err) {
+          return {
+            success: false,
+            message: `無法讀取雲端題庫，尚未匯入：${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+
+        const quizSaveRes = await saveMcpQuizzesToSubcollection(importedQuizzes);
+        if (!quizSaveRes.ok) {
+          return {
+            success: false,
+            message: `題庫寫入失敗，尚未完成匯入：${quizSaveRes.error || 'Firestore save failed'}`,
+          };
+        }
+      }
+
+      const nextPracticeLogs = (Array.isArray(parsed.practiceLogs)
+        ? (parsed.practiceLogs as PracticeLog[])
+        : practiceLogs).map((log) => {
+          const canonicalId = importedWordIdRemap.get(log.wordId);
+          return canonicalId ? { ...log, wordId: canonicalId } : log;
+        });
+      const importedSettings =
+        parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
+          ? (parsed.settings as Partial<UserSettings>)
+          : null;
+      const nextSettings = importedSettings
+        ? { ...INITIAL_USER_SETTINGS, ...importedSettings }
+        : settings;
+      const workspaceSaveRes = await saveWorkspaceToFirestore({
+        wordSets: importedWordSets,
+        words: importedWords,
+        practiceLogs: nextPracticeLogs,
+        quizBank: [],
+        settings: nextSettings,
+        updatedAt: new Date().toISOString(),
+      });
+
+      if (!workspaceSaveRes.ok) {
+        if (importedQuizzes !== null) {
+          const restoreRes = await saveMcpQuizzesToSubcollection(existingQuizzes);
+          const oldIds = new Set(existingQuizzes.map((q) => q.id));
+          const newOnlyIds = importedQuizzes.filter((q) => !oldIds.has(q.id)).map((q) => q.id);
+          const cleanupRes = await deleteMcpQuizzesFromSubcollection(newOnlyIds);
+          if (!restoreRes.ok || !cleanupRes.ok) {
+            console.error('備份匯入失敗後回復題庫也未完全成功：', {
+              restoreError: restoreRes.error,
+              cleanupError: cleanupRes.error,
+            });
+          }
+        }
+        return {
+          success: false,
+          message: `工作區資料寫入失敗，尚未套用備份：${workspaceSaveRes.error || 'Firestore save failed'}`,
+        };
+      }
+
+      // This import intentionally replaces the whole workspace; make it the new
+      // baseline so the next autosave computes diffs from the imported state.
+      persistedWorkspaceRef.current = {
+        wordSets: importedWordSets,
+        words: importedWords,
+        practiceLogs: nextPracticeLogs,
+        quizBank: [],
+        settings: nextSettings,
+        updatedAt: new Date().toISOString(),
+      };
+
+      let cleanupWarning = '';
+      if (importedQuizzes !== null) {
+        const importedIds = new Set(importedQuizzes.map((q) => q.id));
+        const obsoleteIds = existingQuizzes
+          .filter((q) => !importedIds.has(q.id))
+          .map((q) => q.id);
+        const cleanupRes = await deleteMcpQuizzesFromSubcollection(obsoleteIds);
+        if (!cleanupRes.ok) {
+          cleanupWarning = '；但舊題庫清理未完全成功，雲端可能仍保留部分舊題目';
+          console.error('備份匯入後舊題庫清理失敗：', cleanupRes.error);
+        }
+      }
+
+      isRemoteUpdateRef.current = true;
+      immediateSaveRef.current = false;
+      setWordSets(importedWordSets);
+      setWords(importedWords);
+      setPracticeLogs(nextPracticeLogs);
+      if (importedQuizzes !== null) setQuizBank(importedQuizzes);
+      if (importedSettings) setSettings(nextSettings);
+      if (importedWordSets[0]?.id) setRecentSetId(importedWordSets[0].id);
+      setTimeout(() => {
+        isRemoteUpdateRef.current = false;
+      }, 100);
+
+      return {
+        success: true,
+        message: `成功匯入 ${importedWordSets.length} 個單字集、${importedWords.length} 個單字、${nextPracticeLogs.length} 筆作答記錄與 ${importedQuizzes?.length ?? quizBank.length} 題題庫${cleanupWarning}！`,
+      };
     },
-    []
+    [practiceLogs, settings, quizBank]
   );
 
   const resetToDemoData = useCallback(() => {
@@ -1171,6 +1827,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         importBackupJson,
         resetToDemoData,
         isCloudReady: workspaceReady && quizzesReady,
+        workspaceSyncError,
       }}
     >
       {children}

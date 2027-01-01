@@ -1,5 +1,7 @@
 'use client';
 
+import { wordBelongsToSet, getWordSetIds } from '@/lib/wordMembership';
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Volume2, VolumeX } from 'lucide-react';
 import { QuestionType, WordItem } from '@/types/vocu';
@@ -53,7 +55,7 @@ function cleanZhDefinition(def: string, term: string): string {
 
 function buildQuestions(mode: Mode, setId: string, words: WordItem[], childIds: Set<string> = new Set()): Question[] {
   const valid = words.filter((w) => w.term?.trim() && w.definition?.trim());
-  const rawPool = setId === 'all' ? valid : valid.filter((w) => w.setId === setId || childIds.has(w.setId));
+  const rawPool = setId === 'all' ? valid : valid.filter((w) => getWordSetIds(w).some((id) => id === setId || childIds.has(id)));
   const seenTerms = new Set<string>();
   const pool = rawPool.filter((w) => {
     const key = w.term.trim().toLowerCase();
@@ -78,14 +80,16 @@ function buildQuestions(mode: Mode, setId: string, words: WordItem[], childIds: 
   const bySet = new Map<string, WordItem[]>();
   const bySetPos = new Map<string, WordItem[]>();
   for (const w of valid) {
-    const sList = bySet.get(w.setId);
-    if (sList) sList.push(w);
-    else bySet.set(w.setId, [w]);
+    for (const membershipId of getWordSetIds(w)) {
+      const sList = bySet.get(membershipId);
+      if (sList) { if (!sList.some((item) => item.id === w.id)) sList.push(w); }
+      else bySet.set(membershipId, [w]);
 
-    const spKey = `${w.setId}::${w.pos || ''}`;
-    const spList = bySetPos.get(spKey);
-    if (spList) spList.push(w);
-    else bySetPos.set(spKey, [w]);
+      const spKey = `${membershipId}::${w.pos || ''}`;
+      const spList = bySetPos.get(spKey);
+      if (spList) { if (!spList.some((item) => item.id === w.id)) spList.push(w); }
+      else bySetPos.set(spKey, [w]);
+    }
   }
 
   const pickFrom = (
@@ -113,8 +117,9 @@ function buildQuestions(mode: Mode, setId: string, words: WordItem[], childIds: 
       const seen = new Set([correct]);
       const distractors: string[] = [];
 
-      pickFrom(bySetPos.get(`${word.setId}::${word.pos || ''}`), word.id, seen, distractors);
-      pickFrom(bySet.get(word.setId), word.id, seen, distractors);
+      const wordSetId = getWordSetIds(word).find((membershipId) => membershipId === setId || childIds.has(membershipId)) || word.setId;
+      pickFrom(bySetPos.get(`${wordSetId}::${word.pos || ''}`), word.id, seen, distractors);
+      pickFrom(bySet.get(wordSetId), word.id, seen, distractors);
       pickFrom(valid, word.id, seen, distractors);
 
       if (distractors.length < 3) return null;
@@ -250,7 +255,7 @@ export function TranslationChoiceQuiz({
     onRecord([
       {
         wordId: q.word.id,
-        setId: q.word.setId,
+        setId: setId === 'all' ? (getWordSetIds(q.word)[0] || q.word.setId) : setId,
         questionType: mode,
         questionHash: `${mode}-${q.word.id}`,
         userAnswer: `${label}. ${opt.text}`,
@@ -279,9 +284,9 @@ export function TranslationChoiceQuiz({
       <div className="w-full max-w-[760px] mx-auto space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            {q && wordSets.find((s) => s.id === q.word.setId)?.title && (
+            {q && (wordSets.find((s) => s.id === setId)?.title || wordSets.find((s) => s.id === (getWordSetIds(q.word)[0] || q.word.setId))?.title) && (
               <span className="truncate px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-xs text-zinc-300">
-                {wordSets.find((s) => s.id === q.word.setId)?.title}
+                {wordSets.find((s) => s.id === setId)?.title || wordSets.find((s) => s.id === (getWordSetIds(q.word)[0] || q.word.setId))?.title}
               </span>
             )}
           </div>

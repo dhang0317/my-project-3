@@ -1,13 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  loadWorkspaceFromFirestore,
-  saveWorkspaceToFirestore,
-  updateWorkspaceTransaction,
-  saveMcpQuizzesToSubcollection,
-  deleteMcpQuizzesFromSubcollection,
-  loadMcpQuizzesFromSubcollection,
-  migrateLegacyQuizzesToBuckets,
-} from '@/lib/firestoreSync';
+import { firebaseProjectId } from '@/lib/firebase';
+import { loadWorkspaceFromFirestore } from '@/lib/firestoreSync';
 import {
   INITIAL_WORD_SETS,
   INITIAL_WORDS,
@@ -15,21 +8,7 @@ import {
   INITIAL_QUIZ_BANK,
   INITIAL_USER_SETTINGS,
 } from '@/lib/seedData';
-import { analyzeWordPriority, getSentenceComplexity } from '@/lib/quizEngine';
-import { computeQuestionHash } from '@/lib/masking';
-import { buildTermSet, validateQuizAgainstTerms } from '@/lib/quizValidation';
-import { getCanonicalPhraseKeys } from '@/lib/textUtils';
-import { toTraditionalTW } from '@/lib/zhConvert';
-import { QuizItem } from '@/types/vocu';
-
-import {
-  normalizePhraseFormula,
-  getLemmaCandidates,
-  matchTermInMap,
-  resolveWordSet,
-  normalizePosGroups,
-  CORS_HEADERS,
-} from './helpers';
+import { CORS_HEADERS } from './helpers';
 import { handleIssueTool } from './handlers/issues';
 import { handleWordSetReadAndConvert } from './handlers/wordSets';
 import { handleWordQueryTool } from './handlers/wordQueries';
@@ -38,51 +17,78 @@ import { handleQuizWriteTool } from './handlers/quizWrite';
 import { handleMutationTool } from './handlers/mutations';
 import { getCachedWorkspace, setCachedWorkspace, invalidateMcpCache } from './cache';
 
-export const maxDuration = 30;
+const MCP_SERVER_VERSION = '1.4.0';
+const MCP_TOOL_ACTIONS = [
+  'get_word_sets',
+  'create_word_set',
+  'update_word_set',
+  'delete_word_set',
+  'merge_word_sets',
+  'diff_word_sets',
+  'find_word',
+  'add_words',
+  'update_words',
+  'delete_words',
+  'convert_set_to_traditional',
+  'get_used_words',
+  'check_question_hash',
+  'get_quiz_items',
+  'get_archived_quizzes',
+  'push_quiz_items',
+  'update_quiz_items',
+  'move_quiz_items',
+  'delete_quiz_items',
+  'audit_quiz_quality',
+  'audit_quiz_set_assignments',
+  'migrate_quizzes_to_buckets',
+  'get_reported_issues',
+  'resolve_reported_issue',
+  'report_quiz_issue',
+] as const;
+
+function isAuthorized(req: NextRequest): boolean {
+  const expectedKey = process.env.MCP_API_KEY;
+  if (!expectedKey) return true;
+  const authorization = req.headers.get('authorization') || '';
+  const bearer = authorization.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  const supplied = bearer || req.headers.get('x-mcp-api-key') || '';
+  return supplied === expectedKey;
+}
+
+function unauthorizedResponse() {
+  return NextResponse.json(
+    { error: 'Unauthorized' },
+    { status: 401, headers: CORS_HEADERS }
+  );
+}
+
+export const maxDuration = 60;
 
 export async function OPTIONS() {
   return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  if (!isAuthorized(req)) return unauthorizedResponse();
   return NextResponse.json(
     {
       name: 'vocu-mcp-server',
-      version: '1.4.0',
+      version: MCP_SERVER_VERSION,
       protocol: 'Model Context Protocol (JSON-RPC 2.0 over HTTP)',
-      firebaseProjectId: 'vocu-f0d55',
+      firebaseProjectId,
       status: 'ready',
-      tools: [
-        'get_word_sets',
-        'find_word',
-        'get_used_words',
-        'check_question_hash',
-        'push_quiz_items',
-        'update_quiz_items',
-        'move_quiz_items',
-        'audit_quiz_set_assignments',
-        'get_quiz_items',
-        'get_archived_quizzes',
-        'audit_quiz_quality',
-        'diff_word_sets',
-        'delete_quiz_items',
-        'create_word_set',
-        'update_word_set',
-        'delete_word_set',
-        'add_words',
-        'merge_word_sets',
-        'migrate_quizzes_to_buckets',
-        'update_words',
-        'delete_words',
-      ],
+      tools: MCP_TOOL_ACTIONS,
     },
     { headers: CORS_HEADERS }
   );
 }
 
 export async function POST(req: NextRequest) {
+  if (!isAuthorized(req)) return unauthorizedResponse();
+  let requestId: unknown = null;
   try {
     const body = await req.json();
+    requestId = body?.id ?? null;
     const { id, method, params } = body;
 
     if (method === 'initialize') {
@@ -97,7 +103,7 @@ export async function POST(req: NextRequest) {
             },
             serverInfo: {
               name: 'Vocu Français MCP Server',
-              version: '1.2.0',
+              version: MCP_SERVER_VERSION,
             },
           },
         },
@@ -137,33 +143,7 @@ export async function POST(req: NextRequest) {
                   properties: {
                     action: {
                       type: 'string',
-                      enum: [
-                        'get_word_sets',
-                        'create_word_set',
-                        'update_word_set',
-                        'delete_word_set',
-                        'merge_word_sets',
-                        'diff_word_sets',
-                        'find_word',
-                        'add_words',
-                        'update_words',
-                        'delete_words',
-                        'convert_set_to_traditional',
-                        'get_used_words',
-                        'check_question_hash',
-                        'get_quiz_items',
-                        'get_archived_quizzes',
-                        'push_quiz_items',
-                        'update_quiz_items',
-                        'move_quiz_items',
-                        'delete_quiz_items',
-                        'audit_quiz_quality',
-                        'audit_quiz_set_assignments',
-                        'migrate_quizzes_to_buckets',
-                        'get_reported_issues',
-                        'resolve_reported_issue',
-                        'report_quiz_issue',
-                      ],
+                      enum: MCP_TOOL_ACTIONS,
                       description: '要執行的操作名稱',
                     },
                     params: {
@@ -248,14 +228,22 @@ export async function POST(req: NextRequest) {
         toolName === 'update_quiz_items' ||
         toolName === 'move_quiz_items' ||
         toolName === 'delete_quiz_items' ||
-        toolName === 'migrate_quizzes_to_buckets';
+        toolName === 'migrate_quizzes_to_buckets' ||
+        (toolName === 'audit_quiz_set_assignments' &&
+          (args.autoFix === true ||
+            args.deleteOrphans === true ||
+            args.deleteDeletedSetQuizzes === true));
       if (isWriteAction) {
         invalidateMcpCache();
       }
 
       const usesOwnTransaction =
         toolName === 'add_words' ||
-        toolName === 'merge_word_sets' ||
+        toolName === 'create_word_set' ||
+        toolName === 'update_word_set' ||
+        toolName === 'delete_word_set' ||
+        toolName === 'update_words' ||
+        toolName === 'delete_words' ||
         toolName === 'migrate_quizzes_to_buckets';
       const bypassCache = isWriteAction || toolName === 'get_word_sets';
       let loadedWorkspace = !usesOwnTransaction && !bypassCache ? getCachedWorkspace() : null;
@@ -275,13 +263,19 @@ export async function POST(req: NextRequest) {
       };
 
       const wsRes = await handleWordSetReadAndConvert(toolName, args, id, workspace);
-      if (wsRes) return wsRes;
+      if (wsRes) {
+        if (isWriteAction) invalidateMcpCache();
+        return wsRes;
+      }
 
       const wqRes = await handleWordQueryTool(toolName, args, id, workspace);
       if (wqRes) return wqRes;
 
       const qrRes = await handleQuizReadTool(toolName, args, id, workspace);
-      if (qrRes) return qrRes;
+      if (qrRes) {
+        if (isWriteAction) invalidateMcpCache();
+        return qrRes;
+      }
 
       const qwRes = await handleQuizWriteTool(toolName, args, id, workspace);
       if (qwRes) {
@@ -318,7 +312,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         jsonrpc: '2.0',
-        id: null,
+        id: requestId,
         error: { code: -32603, message: String(err) },
       },
       { status: 500, headers: CORS_HEADERS }

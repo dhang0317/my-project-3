@@ -79,6 +79,15 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
   const lines = cleanText.split(/\r?\n/);
   const entries: ParsedVocabEntry[] = [];
   const seen = new Set<string>();
+  const pushNormalized = (term: string, pos: string, definition: string) => {
+    const normalized = normalizeVocabEntry({ term, pos, definition });
+    if (!normalized) return;
+    const key = normalized.term.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      entries.push(normalized);
+    }
+  };
 
   // Header-aware multi-column CSV detection (e.g. "level","set","word","pos","zh",...)
   const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
@@ -104,10 +113,7 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
         const definition = cols[defIdx] || '';
         const pos = (posIdx >= 0 ? cols[posIdx] : '') || 'n.';
         if (!term || !definition || !/[a-zA-Z]/.test(term)) continue;
-        const key = term.toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        entries.push({ term, pos, definition });
+        pushNormalized(term, pos, definition);
       }
       if (entries.length > 0) return entries;
     }
@@ -139,11 +145,7 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
       if (nextLine && /[\u4e00-\u9fff]/.test(nextLine) && !/^[a-zA-Z]/.test(nextLine)) {
         const term = multiLineHeader[1].trim();
         const pos = multiLineHeader[2].trim();
-        const key = term.toLowerCase();
-        if (term && !seen.has(key)) {
-          seen.add(key);
-          entries.push({ term, pos, definition: nextLine });
-        }
+        if (term) pushNormalized(term, pos, nextLine);
         idx = nextIdx;
         continue;
       }
@@ -173,8 +175,13 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
         }
       }
     }
-    // 2. CSV (comma-separated, only if it looks like CSV columns)
-    else if (line.includes(',') && splitCsvLine(line).length >= 2 && /[a-zA-Z]/.test(splitCsvLine(line)[0])) {
+    // 2. CSV (comma-separated, only if it looks like CSV columns and not a line with commas inside [pos]/(pos))
+    else if (
+      line.includes(',') &&
+      !/[\[(][^\])]*,[^\])]*[\])]/.test(line) &&
+      splitCsvLine(line).length >= 2 &&
+      /[a-zA-Z]/.test(splitCsvLine(line)[0])
+    ) {
       const cols = splitCsvLine(line).filter(Boolean);
       if (cols.length >= 3 && POS_REGEX.test(cols[1])) {
         term = cols[0];
@@ -193,7 +200,7 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
       }
     }
 
-    // 3. Fallback: natural text / PDF line ("word (n.) 中文", "word - n. 中文", "word: 中文", "word 中文")
+    // 3. Fallback: natural text / PDF line ("word (n.) 中文", "word [adj., n.] 中文", "word - n. 中文", "word: 中文", "word 中文")
     if (!term || !definition) {
       // Split at first CJK character
       const cjkIdx = line.search(/[\u4e00-\u9fff]/);
@@ -204,9 +211,15 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
         // Strip trailing separators from left: ":", "-", "—", "=", "/"
         left = left.replace(/[\s:\-—=–/]+$/, '').trim();
 
-        // Extract POS from end of left: e.g. "abandon (v.)" or "abandon [vt.]" or "abandon v."
-        const bracketPos = left.match(/[\(\[]\s*([a-z./]+\.?)\s*[\)\]]\s*$/i);
-        if (bracketPos && POS_REGEX.test(bracketPos[1])) {
+        // Extract POS from end of left: e.g. "abandon (v.)", "abandon [vt.]", "funeral [adj., n.]", or "abandon v."
+        const bracketPos = left.match(/[\(\[]\s*([a-z./,\s]+\.?)\s*[\)\]]\s*$/i);
+        if (
+          bracketPos &&
+          bracketPos[1]
+            .split(/[,/\s]+/)
+            .filter(Boolean)
+            .every((p) => POS_REGEX.test(p))
+        ) {
           pos = bracketPos[1].trim();
           left = left.slice(0, bracketPos.index).replace(/[\s:\-—=–]+$/, '').trim();
         } else {
@@ -229,20 +242,10 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
     pos = pos.replace(/^["']|["']$/g, '').trim();
     definition = definition.replace(/^["']|["']$/g, '').trim();
 
-    const pushNormalized = (t: string, p: string, d: string) => {
-      const normalized = normalizeVocabEntry({ term: t, pos: p, definition: d });
-      if (!normalized) return;
-      const key = normalized.term.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        entries.push(normalized);
-      }
-    };
-
     if (term && definition && /[a-zA-Z]/.test(term)) {
       // Split concatenated multi-entry lines while ignoring A / B / sb / sth placeholders
       const segments = definition.split(
-        /(?<=[\u4e00-\u9fff；，、）)])\s+(?=(?!(?:sb|sth|adj|adv|etc|one)\b)[A-Za-z][A-Za-z\-']{2,}(?:\s+[A-Za-z][A-Za-z\-']{2,})?\s+[\u4e00-\u9fff])/i
+        /(?<=[\u4e00-\u9fff；，、）)])\s+(?=(?!(?:sb|sth|adj|adv|etc|one)\b)[A-Za-z][A-Za-z\-']{2,}(?:\s+[A-Za-z][A-Za-z\-']{2,})*\s+(?:[\[(][^\])]+[\])]\s+)?[\u4e00-\u9fff])/i
       );
       if (segments.length > 1) {
         pushNormalized(term, pos, segments[0]);
@@ -250,8 +253,14 @@ export function parseVocabText(rawText: string): ParsedVocabEntry[] {
           const seg = segments[s].trim();
           const cjkPos = seg.search(/[\u4e00-\u9fff]/);
           if (cjkPos > 0) {
-            const segTerm = seg.slice(0, cjkPos).replace(/[\s:\-—=–/]+$/, '').trim();
-            pushNormalized(segTerm, '', seg.slice(cjkPos));
+            let segTerm = seg.slice(0, cjkPos).replace(/[\s:\-—=–/]+$/, '').trim();
+            let segPos = '';
+            const bp = segTerm.match(/[\(\[]\s*([a-z./,\s]+\.?)\s*[\)\]]\s*$/i);
+            if (bp && bp[1].split(/[,/\s]+/).filter(Boolean).every((p) => POS_REGEX.test(p))) {
+              segPos = bp[1].trim();
+              segTerm = segTerm.slice(0, bp.index).replace(/[\s:\-—=–]+$/, '').trim();
+            }
+            pushNormalized(segTerm, segPos, seg.slice(cjkPos));
           }
         }
       } else {

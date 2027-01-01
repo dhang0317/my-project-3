@@ -1,7 +1,9 @@
 'use client';
 
+import { wordBelongsToSet, getWordSetIds } from '@/lib/wordMembership';
+
 import { toTraditionalTW } from '@/lib/zhConvert';
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Play,
   Sparkles,
@@ -51,7 +53,7 @@ export function HomeTab() {
   } = useVocu();
 
   const [selectedSetIds, setSelectedSetIds] = useState<string[]>(() =>
-    recentSetId ? [recentSetId] : []
+    recentSetId && wordSets.some((set) => set.id === recentSetId) ? [recentSetId] : []
   );
   const toggleSetSelection = (id: string) => {
     setSelectedSetIds((prev) => {
@@ -268,7 +270,7 @@ export function HomeTab() {
       });
 
       // 寫入前校驗：targetTerm / 文意選填選項必須存在於目標單字集，否則拒絕寫入
-      const targetTerms = buildTermSet(words.filter((w) => w.setId === targetId));
+      const targetTerms = buildTermSet(words.filter((w) => wordBelongsToSet(w, targetId)));
       const accepted: typeof importedItems = [];
       const rejected: string[] = [];
       importedItems.forEach((item, idx) => {
@@ -342,7 +344,9 @@ export function HomeTab() {
   const wordCountBySetId = useMemo(() => {
     const map = new Map<string, number>();
     for (const w of words) {
-      map.set(w.setId, (map.get(w.setId) || 0) + 1);
+      for (const membershipId of getWordSetIds(w)) {
+        map.set(membershipId, (map.get(membershipId) || 0) + 1);
+      }
     }
     return map;
   }, [words]);
@@ -357,6 +361,36 @@ export function HomeTab() {
     }
     return map;
   }, [wordSets]);
+
+  // Keep selection scoped to word sets that still exist (deleted/merged IDs are discarded).
+  const validSelectedSetIds = useMemo(() => {
+    const validIds = new Set(wordSets.map((set) => set.id));
+    return selectedSetIds.filter((id) => validIds.has(id));
+  }, [selectedSetIds, wordSets]);
+  const hasValidSelection = validSelectedSetIds.length > 0;
+
+  // This effect reconciles UI selection with asynchronously changing workspace data.
+  /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    if (validSelectedSetIds.length !== selectedSetIds.length) {
+      setSelectedSetIds(validSelectedSetIds);
+    }
+    if (validSelectedSetIds.length === 0 && selectedQuestionType !== null) {
+      setSelectedQuestionType(null);
+    }
+  }, [validSelectedSetIds, selectedSetIds.length, selectedQuestionType]);
+
+  // Restore the last-used set once after workspace hydration. Never re-select a
+  // fallback set later when the user deliberately clears a selection or deletes a set.
+  const hasRestoredSelectionRef = useRef(false);
+  useEffect(() => {
+    if (!isCloudReady || hasRestoredSelectionRef.current) return;
+    hasRestoredSelectionRef.current = true;
+    if (!hasValidSelection && recentSetId && wordSets.some((set) => set.id === recentSetId)) {
+      setSelectedSetIds([recentSetId]);
+    }
+  }, [isCloudReady, hasValidSelection, recentSetId, wordSets]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   if (wordSets.length === 0) {
     return (
@@ -437,7 +471,7 @@ export function HomeTab() {
           };
 
           const renderSetCard = (set: (typeof wordSets)[number], isBelow: boolean) => {
-            const isSelected = selectedSetIds.includes(set.id);
+            const isSelected = validSelectedSetIds.includes(set.id);
             const isDragging = draggingSetId === set.id;
             const isDragOver = dragOverTarget?.id === set.id;
             const childSets = childSetsByParent.get(set.id) || [];
@@ -446,7 +480,7 @@ export function HomeTab() {
             for (const c of childSets) {
               totalWordCount += wordCountBySetId.get(c.id) || 0;
             }
-            const hasSelectedChild = childSets.some((c) => selectedSetIds.includes(c.id));
+            const hasSelectedChild = childSets.some((c) => validSelectedSetIds.includes(c.id));
             const isExpanded = isSelected || hasSelectedChild;
 
             return (
@@ -459,7 +493,7 @@ export function HomeTab() {
                 }}
                 className={`text-left p-2.5 sm:p-3 rounded-xl border transition-all duration-150 cursor-pointer relative select-none ${
                   isDragging
-                    ? 'opacity-50 scale-[0.98] border-dashed border-white/60 bg-white/[0.06] z-20'
+                    ? 'opacity-50 scale-[0.98] border-dashed border-white/60 bg-[#000000] z-20'
                     : isDragOver
                       ? 'bg-white/[0.1] border-white ring-2 ring-white/40 scale-[1.01]'
                       : isSelected
@@ -554,7 +588,7 @@ export function HomeTab() {
                               className={`px-2 py-1 rounded-lg border text-[11px] transition cursor-pointer whitespace-nowrap ${
                                 childSelected
                                   ? 'bg-white text-[#000000] border-white font-semibold'
-                                  : 'bg-[#222225] text-zinc-200 border-white/10 hover:border-white/30'
+                                  : 'bg-[#000000] text-zinc-200 border-white/10 hover:border-white/30'
                               }`}
                             >
                               {child.title}
@@ -628,7 +662,7 @@ export function HomeTab() {
                   data-set-zone="above"
                   className={`text-center py-4 rounded-2xl border border-dashed text-xs transition ${
                     dragOverTarget && dragOverTarget.id === null && !dragOverTarget.belowDivider
-                      ? 'border-white text-white bg-white/[0.06]'
+                      ? 'border-white text-white bg-[#000000]'
                       : 'border-white/10 text-zinc-500'
                   }`}
                 >
@@ -676,13 +710,15 @@ export function HomeTab() {
           );
         })()}
 
+        {hasValidSelection && (
+          <>
         {/* 題型選擇器（全裝置精簡版） */}
         <div className="shrink-0">
           <div className="grid grid-cols-3 md:grid-cols-6 gap-2">
             {(() => {
-              const hasSelection = selectedSetIds.length > 0;
+              const hasSelection = hasValidSelection;
               const scopeIds = new Set<string>();
-              for (const id of selectedSetIds) {
+              for (const id of validSelectedSetIds) {
                 scopeIds.add(id);
                 const children = childSetsByParent.get(id) || [];
                 for (const c of children) scopeIds.add(c.id);
@@ -720,12 +756,12 @@ export function HomeTab() {
                 : 0;
 
               const items: Array<readonly [QuestionType, string, boolean]> = [
-                ['word_bank_cloze', '文意選填', hasSelection && wbCount === 0],
-                ['letter_hint_cloze', '文意字彙', hasSelection && lhCount === 0],
-                ['multiple_choice_cloze', '單句克漏字', hasSelection && mcCount === 0],
-                ['zh_to_en_choice', '看中選英', hasSelection && wordCount < 4],
-                ['en_to_zh_choice', '看英選中', hasSelection && wordCount < 4],
-                ['flashcard', '單字閃卡', hasSelection && wordCount === 0],
+                ['word_bank_cloze', '文意選填', !hasSelection || wbCount === 0],
+                ['letter_hint_cloze', '文意字彙', !hasSelection || lhCount === 0],
+                ['multiple_choice_cloze', '單句克漏字', !hasSelection || mcCount === 0],
+                ['zh_to_en_choice', '看中選英', !hasSelection || wordCount < 4],
+                ['en_to_zh_choice', '看英選中', !hasSelection || wordCount < 4],
+                ['flashcard', '單字閃卡', !hasSelection || wordCount === 0],
               ];
 
               return items.map(([type, label, isDisabled]) => {
@@ -745,7 +781,7 @@ export function HomeTab() {
                         ? 'bg-[#000000] text-zinc-600 border-white/5 cursor-not-allowed opacity-60 font-medium'
                         : active
                           ? 'bg-white text-[#000000] border-white font-bold cursor-pointer'
-                          : 'bg-white/[0.04] text-zinc-200 border-white/10 hover:border-white/25 font-semibold cursor-pointer'
+                          : 'bg-[#000000] text-zinc-200 border-white/10 hover:border-white/25 font-semibold cursor-pointer'
                     }`}
                   >
                     <span className="text-xs sm:text-sm whitespace-nowrap">{label}</span>
@@ -789,18 +825,18 @@ export function HomeTab() {
         <div className="sticky bottom-0 z-20 -mx-1 sm:-mx-8 px-1 sm:px-8 pt-2 pb-2 bg-[#000000]/90 backdrop-blur-md border-t border-white/10">
           <button
             id="start-practice-main-btn"
-            disabled={!isCloudReady || selectedSetIds.length === 0 || !selectedQuestionType}
+            disabled={!isCloudReady || !hasValidSelection || !selectedQuestionType}
             onClick={() => {
-              if (selectedSetIds.length === 0 || !selectedQuestionType) return;
+              if (!hasValidSelection || !selectedQuestionType) return;
               startQuiz({
-                setId: selectedSetIds[0],
-                setIds: selectedSetIds,
+                setId: validSelectedSetIds[0],
+                setIds: validSelectedSetIds,
                 questionType: selectedQuestionType,
                 questionCount: selectedQuestionType === 'word_bank_cloze' ? 10 : 5,
               });
             }}
             className={`w-full py-3 px-6 rounded-2xl font-bold text-base shadow-lg shadow-white/5 flex items-center justify-center gap-2.5 transition-all ${
-              isCloudReady && selectedSetIds.length > 0 && selectedQuestionType
+              isCloudReady && hasValidSelection && selectedQuestionType
                 ? 'bg-white hover:bg-zinc-200 active:scale-[0.995] text-[#000000] cursor-pointer'
                 : 'bg-[#000000] border border-white/15 text-zinc-400 cursor-not-allowed'
             }`}
@@ -813,15 +849,15 @@ export function HomeTab() {
             <span className="truncate">
               {!isCloudReady
                 ? '雲端題庫同步中...'
-                : selectedSetIds.length === 0 || !selectedQuestionType
-                  ? selectedSetIds.length === 0 && !selectedQuestionType
+                : !hasValidSelection || !selectedQuestionType
+                  ? !hasValidSelection && !selectedQuestionType
                     ? '請先選擇單字集與題型'
-                    : selectedSetIds.length === 0
+                    : !hasValidSelection
                       ? '請先選擇單字集'
                       : '請先選擇題型'
                   : `開始練習（${
-                      selectedSetIds.length > 1
-                        ? `已選 ${selectedSetIds.length} 個`
+                      validSelectedSetIds.length > 1
+                        ? `已選 ${validSelectedSetIds.length} 個`
                         : currentSet?.title || ''
                     }・${
                       (
@@ -838,6 +874,8 @@ export function HomeTab() {
             </span>
           </button>
         </div>
+          </>
+        )}
       </section>
     </div>
   );

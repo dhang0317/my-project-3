@@ -1,4 +1,6 @@
 'use client';
+
+import { wordBelongsToSet, getWordSetIds } from '@/lib/wordMembership';
 import { sanitizeDefinition, sanitizeTermAndPos } from '@/lib/textUtils';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -67,7 +69,7 @@ export function FlashcardQuiz({
     for (const s of wordSets) {
       if (s.parentId && targetSetIds.has(s.parentId)) targetSetIds.add(s.id);
     }
-    const rawPool = setId === 'all' ? valid : valid.filter((w) => targetSetIds.has(w.setId));
+    const rawPool = setId === 'all' ? valid : valid.filter((w) => getWordSetIds(w).some((id) => targetSetIds.has(id)));
     const seen = new Set<string>();
     const unique = rawPool.filter((w) => {
       const key = w.term.trim().toLowerCase();
@@ -161,11 +163,12 @@ export function FlashcardQuiz({
         autoTimerRef.current = null;
       }
       if (!autoPlay || deck.length === 0) return;
-      autoTimerRef.current = window.setTimeout(() => {
+      const advance = () => {
         setFlipped(false);
         setIndex((i) => (i + 1 >= deck.length ? 0 : i + 1));
-        scheduleAutoAdvance(1000);
-      }, delayMs);
+        autoTimerRef.current = window.setTimeout(advance, 1000);
+      };
+      autoTimerRef.current = window.setTimeout(advance, delayMs);
     },
     [autoPlay, deck.length]
   );
@@ -368,7 +371,7 @@ export function FlashcardQuiz({
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div className="inline-flex items-center rounded-xl border border-white/10 bg-[#222225] p-0.5 text-xs sm:text-sm font-medium shrink-0">
               {([
-                ['en', '法', '隱藏中文（點擊翻看）'],
+                ['en', '英', '隱藏中文（點擊翻看）'],
                 ['zh', '中', '隱藏法文（點擊翻看）'],
                 ['both', '全', '同時顯示法文與中文'],
               ] as const).map(([key, label, title]) => (
@@ -509,9 +512,9 @@ export function FlashcardQuiz({
           }}
           className="flex-1 min-h-[340px] sm:min-h-[400px] border border-white/15 hover:border-white/30 rounded-3xl p-6 sm:p-10 pt-16 sm:pt-24 bg-[#000000] flex flex-col items-center justify-start text-center cursor-pointer transition select-none relative"
         >
-          {setTitleMap.get(word.setId) && (
+          {(setTitleMap.get(setId) || setIds?.map((id) => setTitleMap.get(id)).find(Boolean) || setTitleMap.get(getWordSetIds(word)[0] || word.setId)) && (
             <span className="absolute top-5 left-5 max-w-[calc(100%-5.5rem)] truncate px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-xs text-zinc-400">
-              {setTitleMap.get(word.setId)}
+              {(setTitleMap.get(setId) || setIds?.map((id) => setTitleMap.get(id)).find(Boolean) || setTitleMap.get(getWordSetIds(word)[0] || word.setId))}
             </span>
           )}
           <div className="absolute bottom-4 right-4" onClick={(e) => e.stopPropagation()}>

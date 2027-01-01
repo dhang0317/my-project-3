@@ -1,5 +1,7 @@
 'use client';
 
+import { wordBelongsToSet, getWordSetIds } from '@/lib/wordMembership';
+
 import React, { useState, useMemo } from 'react';
 import {
   CheckCircle2,
@@ -106,7 +108,7 @@ export function HistoryTab() {
     return words.map((w) => ({
       word: w,
       analysis: analyzeWordPriority(w, logsByWordId.get(w.id) || empty, settings.cooldownThreshold),
-      set: setMap.get(w.setId),
+      set: setMap.get(getWordSetIds(w)[0] || w.setId),
     }));
   }, [words, logsByWordId, settings.cooldownThreshold, setMap]);
 
@@ -147,7 +149,9 @@ export function HistoryTab() {
   const setCountMap = useMemo(() => {
     const direct = new Map<string, number>();
     for (const w of words) {
-      direct.set(w.setId, (direct.get(w.setId) || 0) + 1);
+      for (const membershipId of getWordSetIds(w)) {
+        direct.set(membershipId, (direct.get(membershipId) || 0) + 1);
+      }
     }
     const total = new Map<string, number>();
     for (const s of wordSets) {
@@ -176,7 +180,7 @@ export function HistoryTab() {
     return analyzedWords
       .filter((item) => {
         if (isSentenceEntry(item.word.term) !== (libraryMode === 'sentences')) return false;
-        if (allowedSetIds && !allowedSetIds.has(item.word.setId)) return false;
+        if (allowedSetIds && !getWordSetIds(item.word).some((id) => allowedSetIds.has(id))) return false;
         if (statusFilter !== 'all' && item.analysis.status !== statusFilter) return false;
         if (q && !item.word.term.toLowerCase().includes(q) && !item.word.definition.toLowerCase().includes(q)) return false;
         return true;
@@ -270,7 +274,7 @@ export function HistoryTab() {
                 : wordSets.filter((s) => s.id === selectedSetFilter);
               const targetWords = isAll
                 ? words
-                : words.filter((w) => w.setId === selectedSetFilter);
+                : words.filter((w) => wordBelongsToSet(w, selectedSetFilter));
               const safeTitle = isAll
                 ? 'backup'
                 : (setMap.get(selectedSetFilter)?.title || 'set').replace(/[\\/:*?"<>|]/g, '_');
@@ -306,7 +310,7 @@ export function HistoryTab() {
               const isAll = selectedSetFilter === 'all';
               const targetWords = isAll
                 ? words
-                : words.filter((w) => w.setId === selectedSetFilter);
+                : words.filter((w) => wordBelongsToSet(w, selectedSetFilter));
               const safeTitle = isAll
                 ? 'backup'
                 : (setMap.get(selectedSetFilter)?.title || 'set').replace(/[\\/:*?"<>|]/g, '_');
@@ -442,7 +446,7 @@ export function HistoryTab() {
           onClick={() => setSetPickerOpen(false)}
         >
           <div
-            className="w-full max-w-md max-h-[80vh] flex flex-col rounded-2xl border border-white/15 bg-[#121212] overflow-hidden shadow-2xl"
+            className="w-full max-w-md max-h-[80vh] flex flex-col rounded-2xl border border-white/15 bg-[#000000] overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/10">

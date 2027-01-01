@@ -1,16 +1,14 @@
 import { NextResponse } from 'next/server';
+import { getWordSetIds, wordBelongsToSet } from '@/lib/wordMembership';
 import {
   VocuWorkspaceDoc,
   loadMcpQuizzesBySetId,
   loadMcpQuizzesFromSubcollection,
 } from '@/lib/firestoreSync';
-import { analyzeWordPriority } from '@/lib/quizEngine';
 import { QuizItem } from '@/types/vocu';
 import {
   getLemmaCandidates,
-  matchTermInMap,
   resolveWordSet,
-  normalizePosGroups,
   CORS_HEADERS,
 } from '../helpers';
 
@@ -54,10 +52,11 @@ export async function handleWordQueryTool(
           }
           const offset = typeof args.offset === 'number' && args.offset > 0 ? Math.floor(args.offset) : 0;
           const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : 100;
-          const setWords = workspace.words.filter((w) => targetSetIds.has(w.setId));
+          const setWords = workspace.words.filter((w) => getWordSetIds(w).some((setId) => targetSetIds.has(setId)));
           const paged = setWords.slice(offset, offset + limit).map((w) => ({
             id: w.id,
             setId: w.setId,
+            setIds: getWordSetIds(w),
             term: w.term,
             pos: w.pos || '',
             definition: w.definition || '',
@@ -124,22 +123,26 @@ export async function handleWordQueryTool(
           const sameSetTermCount = new Map<string, number>();
           const validWordIdsBySet = new Map<string, Set<string>>();
           for (const w of workspace.words) {
-            const k = `${w.setId}::${String(w.term || '').trim().toLowerCase()}`;
-            sameSetTermCount.set(k, (sameSetTermCount.get(k) || 0) + 1);
-            if (!validWordIdsBySet.has(w.setId)) validWordIdsBySet.set(w.setId, new Set());
-            validWordIdsBySet.get(w.setId)!.add(w.id);
+            for (const membershipId of getWordSetIds(w)) {
+              const k = `${membershipId}::${String(w.term || '').trim().toLowerCase()}`;
+              sameSetTermCount.set(k, (sameSetTermCount.get(k) || 0) + 1);
+              if (!validWordIdsBySet.has(membershipId)) validWordIdsBySet.set(membershipId, new Set());
+              validWordIdsBySet.get(membershipId)!.add(w.id);
+            }
           }
 
           const matches = matchedWords.map((w) => {
             const wCands = new Set(getLemmaCandidates(String(w.term || '')));
-            const setWordIds = validWordIdsBySet.get(w.setId);
-            const hasDuplicateTermInSet =
-              (sameSetTermCount.get(`${w.setId}::${String(w.term || '').trim().toLowerCase()}`) || 0) > 1;
+            const memberships = getWordSetIds(w);
+            const setWordIds = new Set(memberships.flatMap((membershipId) => Array.from(validWordIdsBySet.get(membershipId) || [])));
+            const hasDuplicateTermInSet = memberships.some((membershipId) =>
+              (sameSetTermCount.get(`${membershipId}::${String(w.term || '').trim().toLowerCase()}`) || 0) > 1
+            );
             let mc = 0;
             let lh = 0;
             let wb = 0;
             for (const q of allQuizzes) {
-              if (q.setId !== w.setId) continue;
+              if (!memberships.includes(q.setId)) continue;
               if (q.type === 'word_bank_cloze') {
                 const hit = (q.answers || []).some((a) => {
                   const t = typeof a === 'string' ? a : String((a as unknown as Record<string, unknown>)?.term || '');
@@ -159,6 +162,7 @@ export async function handleWordQueryTool(
             }
             return {
               setId: w.setId,
+              setIds: memberships,
               setTitle: setTitleById.get(w.setId) || w.setId,
               wordId: w.id,
               term: w.term,
@@ -239,7 +243,7 @@ export async function handleWordQueryTool(
 
         const canonTermMap = new Map<string, string>();
         const relevantWords = scopedSetId
-          ? workspace.words.filter((w) => w.setId === scopedSetId)
+          ? workspace.words.filter((w) => wordBelongsToSet(w, scopedSetId))
           : workspace.words;
         for (const w of relevantWords) {
           const base = String(w.term || '').trim().toLowerCase();
@@ -280,23 +284,23 @@ export async function handleWordQueryTool(
               const raw = opt as unknown;
               let t = '';
               if (typeof raw === 'string') {
-                t = raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/i, '').trim();
+                t = raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/, '').trim();
               } else if (raw && typeof raw === 'object') {
                 const obj = raw as Record<string, unknown>;
                 t = String(obj.term || obj.word || obj.text || obj.value || '').trim();
               }
-              if (t && !/^[A-J]$/i.test(t)) extractedTerms.add(t.toLowerCase());
+              if (t && !/^[A-J]$/.test(t)) extractedTerms.add(t.toLowerCase());
             }
             for (const ans of q.answers ?? []) {
               const raw = ans as unknown;
               let t = '';
               if (typeof raw === 'string') {
-                t = raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/i, '').trim();
+                t = raw.replace(/^(?:\([A-J]\)\s*|[A-J][\.\)\:]\s*|[A-J]\s+)/, '').trim();
               } else if (raw && typeof raw === 'object') {
                 const obj = raw as Record<string, unknown>;
                 t = String(obj.term || obj.word || obj.answer || obj.text || obj.value || '').trim();
               }
-              if (t && !/^[A-J]$/i.test(t)) extractedTerms.add(t.toLowerCase());
+              if (t && !/^[A-J]$/.test(t)) extractedTerms.add(t.toLowerCase());
             }
             for (const rawKey of extractedTerms) {
               rawByType[q.type].set(rawKey, (rawByType[q.type].get(rawKey) ?? 0) + 1);
@@ -327,10 +331,11 @@ export async function handleWordQueryTool(
           let allEntries: Array<{ term: string; count: number; variants?: Array<{ term: string; count: number }> }>;
           if (groupByLemma && rawM) {
             const grouped = new Map<string, { total: number; variants: Array<{ term: string; count: number }> }>();
+            const knownCanonicalTerms = new Set(m.keys());
             for (const [rawTerm, count] of rawM.entries()) {
               const canon = toCanonicalTerm(rawTerm);
               const cands = getLemmaCandidates(canon).sort((a, b) => a.length - b.length || a.localeCompare(b));
-              const root = cands[0] || canon;
+              const root = cands.find((candidate) => knownCanonicalTerms.has(candidate)) || canon;
               if (!grouped.has(root)) grouped.set(root, { total: 0, variants: [] });
               const g = grouped.get(root)!;
               g.total += count;
