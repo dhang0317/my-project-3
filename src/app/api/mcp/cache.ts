@@ -1,6 +1,6 @@
 import { VocuWorkspaceDoc } from '@/lib/firestoreSync';
 
-const DEFAULT_TTL_MS = 20_000;
+const DEFAULT_TTL_MS = 120_000;
 
 let cachedWorkspace: VocuWorkspaceDoc | null = null;
 let cachedWorkspaceAt = 0;

@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { firebaseProjectId } from '@/lib/firebase';
-import { loadWorkspaceFromFirestore, migrateWordsToSetBuckets } from '@/lib/firestoreSync';
+import {
+  loadWorkspaceFromFirestore,
+  loadWorkspaceMetaFromFirestore,
+  loadWordsBySetIdFromIndex,
+  migrateWordsToSetBuckets,
+} from '@/lib/firestoreSync';
 import {
   INITIAL_WORD_SETS,
   INITIAL_WORDS,
@@ -8,7 +13,7 @@ import {
   INITIAL_QUIZ_BANK,
   INITIAL_USER_SETTINGS,
 } from '@/lib/seedData';
-import { CORS_HEADERS } from './helpers';
+import { CORS_HEADERS, resolveWordSet } from './helpers';
 import { handleIssueTool } from './handlers/issues';
 import { handleWordSetReadAndConvert } from './handlers/wordSets';
 import { handleWordQueryTool } from './handlers/wordQueries';
@@ -272,6 +277,84 @@ export async function POST(req: NextRequest) {
         toolName === 'migrate_quizzes_to_buckets';
       const bypassCache = (isWriteAction && !isQuizOnlyWrite) || toolName === 'get_word_sets';
       let loadedWorkspace = !usesOwnTransaction && !bypassCache ? getCachedWorkspace() : null;
+
+      // Per-set fast path: avoid reading all ~90 word_buckets on cold start when the tool is scoped to specific set(s)
+      if (!usesOwnTransaction && !loadedWorkspace) {
+        let rawSetKeys: string[] | null = null;
+        let includeChildSets = false;
+
+        if (toolName === 'find_word') {
+          const hasTerms =
+            (Array.isArray(args.terms) && args.terms.some((t: unknown) => String(t || '').trim())) ||
+            Boolean(String(args.term || '').trim());
+          const rawSetId = typeof args.setId === 'string' ? args.setId.trim() : '';
+          if (!hasTerms && rawSetId) {
+            rawSetKeys = [rawSetId];
+            includeChildSets = args.includeChildren !== false;
+          }
+        } else if (toolName === 'get_used_words') {
+          const rawSetId = typeof args.setId === 'string' ? args.setId.trim() : '';
+          if (rawSetId) rawSetKeys = [rawSetId];
+        } else if (toolName === 'push_quiz_items' && Array.isArray(args.items) && args.items.length > 0) {
+          const defaultSetId = typeof args.setId === 'string' ? args.setId.trim() : '';
+          const keys = new Set<string>();
+          let allHaveSetId = true;
+          for (const item of args.items) {
+            const itemSetId =
+              item && typeof item === 'object' && typeof (item as Record<string, unknown>).setId === 'string'
+                ? String((item as Record<string, unknown>).setId).trim()
+                : defaultSetId;
+            if (!itemSetId) {
+              allHaveSetId = false;
+              break;
+            }
+            keys.add(itemSetId);
+          }
+          if (allHaveSetId && keys.size > 0 && keys.size <= 10) {
+            rawSetKeys = Array.from(keys);
+          }
+        }
+
+        if (rawSetKeys && rawSetKeys.length > 0) {
+          const meta = await loadWorkspaceMetaFromFirestore();
+          if (meta && Array.isArray(meta.wordSets)) {
+            const resolvedIds = new Set<string>();
+            let allResolved = true;
+            for (const key of rawSetKeys) {
+              const matched = resolveWordSet(meta.wordSets, key);
+              if (!matched) {
+                allResolved = false;
+                break;
+              }
+              resolvedIds.add(matched.id);
+              if (includeChildSets) {
+                for (const s of meta.wordSets) {
+                  if (s.parentId === matched.id) resolvedIds.add(s.id);
+                }
+              }
+            }
+            if (allResolved && resolvedIds.size > 0) {
+              const indexedGroups = await Promise.all(
+                Array.from(resolvedIds).map((sid) => loadWordsBySetIdFromIndex(sid))
+              );
+              if (indexedGroups.every((g) => g !== null)) {
+                const scopedWords = Array.from(
+                  new Map(
+                    indexedGroups
+                      .flatMap((g) => g || [])
+                      .map((w) => [w.id, w])
+                  ).values()
+                );
+                loadedWorkspace = {
+                  ...meta,
+                  words: scopedWords,
+                };
+              }
+            }
+          }
+        }
+      }
+
       if (!usesOwnTransaction && !loadedWorkspace) {
         loadedWorkspace = await loadWorkspaceFromFirestore();
         if (loadedWorkspace && !bypassCache) {
@@ -289,7 +372,7 @@ export async function POST(req: NextRequest) {
 
       const wsRes = await handleWordSetReadAndConvert(toolName, args, id, workspace);
       if (wsRes) {
-        if (isWriteAction) invalidateMcpCache();
+        if (isWriteAction && !isQuizOnlyWrite) invalidateMcpCache();
         return wsRes;
       }
 
@@ -298,19 +381,19 @@ export async function POST(req: NextRequest) {
 
       const qrRes = await handleQuizReadTool(toolName, args, id, workspace);
       if (qrRes) {
-        if (isWriteAction) invalidateMcpCache();
+        if (isWriteAction && !isQuizOnlyWrite) invalidateMcpCache();
         return qrRes;
       }
 
       const qwRes = await handleQuizWriteTool(toolName, args, id, workspace);
       if (qwRes) {
-        if (isWriteAction) invalidateMcpCache();
+        if (isWriteAction && !isQuizOnlyWrite) invalidateMcpCache();
         return qwRes;
       }
 
       const mutRes = await handleMutationTool(toolName, args, id, workspace);
       if (mutRes) {
-        if (isWriteAction) invalidateMcpCache();
+        if (isWriteAction && !isQuizOnlyWrite) invalidateMcpCache();
         return mutRes;
       }
 
