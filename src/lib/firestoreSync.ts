@@ -416,6 +416,55 @@ function mergeUserSettingsChanges(
   return merged as unknown as UserSettings;
 }
 
+function areWordArraysIdentical(a: WordItem[] | undefined, b: WordItem[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function updateWorkspaceMetaTransaction<T>(
+  updater: (current: VocuWorkspaceDoc | null) => { next: VocuWorkspaceDoc; result: T } | { error: string }
+): Promise<{ ok: boolean; result?: T; error?: string; docSizeBytes?: number }> {
+  let lastDocSizeBytes: number | undefined;
+  try {
+    const workspaceRef = doc(db, WORKSPACE_COLLECTION, DEFAULT_DOC_ID);
+    const txResult = await runTransaction(db, async (tx) => {
+      const workspaceSnap = await tx.get(workspaceRef);
+      const workspaceData = workspaceSnap.exists()
+        ? (workspaceSnap.data() as VocuWorkspaceDoc)
+        : null;
+      const outcome = updater(workspaceData);
+      if ('error' in outcome) throw new Error(outcome.error);
+
+      const previousUpdatedAt = Date.parse(workspaceData?.updatedAt || '');
+      const nextUpdatedAt = new Date(
+        Math.max(Date.now(), Number.isFinite(previousUpdatedAt) ? previousUpdatedAt + 1 : 0)
+      ).toISOString();
+      const preservedLegacyWords = Array.isArray(workspaceData?.words) ? workspaceData.words : [];
+      const cleanJson = JSON.stringify({
+        ...outcome.next,
+        updatedAt: nextUpdatedAt,
+        words: preservedLegacyWords,
+      });
+      lastDocSizeBytes = new TextEncoder().encode(cleanJson).length;
+      const cleanData = JSON.parse(cleanJson);
+      tx.set(workspaceRef, cleanData);
+      return outcome.result;
+    });
+    return { ok: true, result: txResult, docSizeBytes: lastDocSizeBytes };
+  } catch (err) {
+    console.error('Firestore meta transaction error:', err);
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      docSizeBytes: lastDocSizeBytes,
+    };
+  }
+}
+
 /**
  * When a baseline is supplied, persist only the caller's changes against the
  * latest transaction snapshot. This prevents an old UI snapshot from erasing
@@ -426,6 +475,26 @@ export async function saveWorkspaceToFirestore(
   data: VocuWorkspaceDoc,
   baseData?: VocuWorkspaceDoc | null
 ): Promise<{ ok: boolean; error?: string }> {
+  if (baseData && areWordArraysIdentical(baseData.words, data.words)) {
+    const result = await updateWorkspaceMetaTransaction((current) => {
+      if (!current) {
+        return { next: data, result: undefined };
+      }
+      const next: VocuWorkspaceDoc = {
+        ...current,
+        ...data,
+        wordSets: mergeArrayChangesById(baseData.wordSets || [], data.wordSets || [], current.wordSets || []),
+        words: [],
+        practiceLogs: mergeArrayChangesById(baseData.practiceLogs || [], data.practiceLogs || [], current.practiceLogs || []),
+        quizBank: mergeArrayChangesById(baseData.quizBank || [], data.quizBank || [], current.quizBank || []),
+        settings: mergeUserSettingsChanges(baseData.settings, data.settings, current.settings),
+        updatedAt: data.updatedAt,
+      };
+      return { next, result: undefined };
+    });
+    return result.ok ? { ok: true } : { ok: false, error: result.error };
+  }
+
   const result = await updateWorkspaceTransaction((current) => {
     if (!baseData || !current) {
       return { next: data, result: undefined };

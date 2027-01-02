@@ -228,6 +228,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   const immediateSaveRef = React.useRef(false);
   // Serialize workspace writes: an older in-flight snapshot must never finish after a newer save.
   const workspaceSaveQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+  const hasPendingWorkspaceSaveRef = React.useRef(false);
   // Last confirmed cloud snapshot is the baseline for safe field-level merging.
   const persistedWorkspaceRef = React.useRef<VocuWorkspaceDoc | null>(null);
   const hasMountedRef = React.useRef(false);
@@ -442,13 +443,19 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       lastVisibilitySyncRef.current = now;
       loadWorkspaceMetaFromFirestore().then((remote) => {
         if (!active || !remote) return;
+        const keepLocalSets = hasPendingWorkspaceSaveRef.current;
         persistedWorkspaceRef.current = {
           ...(persistedWorkspaceRef.current || remote),
           ...remote,
+          wordSets: keepLocalSets
+            ? (persistedWorkspaceRef.current?.wordSets || remote.wordSets || [])
+            : remote.wordSets,
           words: persistedWorkspaceRef.current?.words || [],
         };
         isRemoteUpdateRef.current = true;
-        if (Array.isArray(remote.wordSets)) setWordSets(remote.wordSets);
+        if (Array.isArray(remote.wordSets) && !keepLocalSets) {
+          setWordSets(remote.wordSets);
+        }
         if (Array.isArray(remote.practiceLogs)) {
           setPracticeLogs((prev) => {
             const byId = new Map<string, PracticeLog>();
@@ -460,6 +467,17 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
               b.answeredAt.localeCompare(a.answeredAt)
             );
           });
+        }
+        if (remote.settings) {
+          setSettings((prev) => ({
+            ...INITIAL_USER_SETTINGS,
+            ...prev,
+            ...remote.settings,
+            questionRatings: {
+              ...(prev.questionRatings || {}),
+              ...(remote.settings?.questionRatings || {}),
+            },
+          }));
         }
         setTimeout(() => {
           isRemoteUpdateRef.current = false;
@@ -577,6 +595,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     };
     const initialDelay = immediateSaveRef.current ? 0 : 1500;
     immediateSaveRef.current = false;
+    hasPendingWorkspaceSaveRef.current = true;
 
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -598,6 +617,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         if (result?.ok) {
           persistedWorkspaceRef.current = snapshot;
+          hasPendingWorkspaceSaveRef.current = false;
           setWorkspaceSyncError(null);
           return;
         }
@@ -1624,11 +1644,23 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         loadMcpQuizzesFromSubcollection(true).catch(() => null),
       ]);
       isRemoteUpdateRef.current = true;
+      const nextBaselineWords =
+        Array.isArray(freshWords) && freshWords.length > 0
+          ? freshWords
+          : persistedWorkspaceRef.current?.words || [];
       if (meta) {
-        persistedWorkspaceRef.current = meta;
+        persistedWorkspaceRef.current = {
+          ...meta,
+          words: nextBaselineWords,
+        };
         if (Array.isArray(meta.wordSets)) setWordSets(meta.wordSets);
         if (Array.isArray(meta.practiceLogs)) setPracticeLogs(meta.practiceLogs);
         if (meta.settings) setSettings({ ...INITIAL_USER_SETTINGS, ...meta.settings });
+      } else if (Array.isArray(freshWords) && freshWords.length > 0 && persistedWorkspaceRef.current) {
+        persistedWorkspaceRef.current = {
+          ...persistedWorkspaceRef.current,
+          words: freshWords,
+        };
       }
       if (Array.isArray(freshWords) && freshWords.length > 0) {
         setWords(freshWords);
