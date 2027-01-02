@@ -13,20 +13,30 @@ function VocuShell() {
   const { activeTab } = useVocu();
 
   React.useEffect(() => {
-    const onTouchMove = (e: TouchEvent) => {
+    let canScroll = false;
+    const onTouchStart = (e: TouchEvent) => {
+      canScroll = false;
       let el = e.target as HTMLElement | null;
       while (el && el !== document.body && el !== document.documentElement) {
-        const style = window.getComputedStyle(el);
-        const canScrollY =
-          (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-          el.scrollHeight > el.clientHeight;
-        if (canScrollY) return;
+        if (el.scrollHeight > el.clientHeight) {
+          const style = window.getComputedStyle(el);
+          if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
+            canScroll = true;
+            return;
+          }
+        }
         el = el.parentElement;
       }
-      e.preventDefault();
     };
+    const onTouchMove = (e: TouchEvent) => {
+      if (!canScroll) e.preventDefault();
+    };
+    document.addEventListener('touchstart', onTouchStart, { passive: true });
     document.addEventListener('touchmove', onTouchMove, { passive: false });
-    return () => document.removeEventListener('touchmove', onTouchMove);
+    return () => {
+      document.removeEventListener('touchstart', onTouchStart);
+      document.removeEventListener('touchmove', onTouchMove);
+    };
   }, []);
 
   const [hasVisitedHistory, setHasVisitedHistory] = React.useState(activeTab === 'history');
@@ -53,7 +63,7 @@ function VocuShell() {
           </div>
           {hasVisitedHistory && (
             <div className={activeTab === 'history' ? '' : 'hidden'}>
-              <HistoryTab />
+              <HistoryTab isActive={activeTab === 'history'} />
             </div>
           )}
         </div>

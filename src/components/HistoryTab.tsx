@@ -29,8 +29,35 @@ import { WeightStatusBadge } from './SetIcon';
 import { ImportControl } from './ImportControl';
 import { WordWeightStatus } from '@/types/vocu';
 
-export function HistoryTab() {
+type HistoryTabInnerProps = Pick<
+  ReturnType<typeof useVocu>,
+  'wordSets' | 'words' | 'practiceLogs' | 'settings' | 'startQuiz' | 'deduplicateWords'
+> & { isActive: boolean };
+
+export function HistoryTab({ isActive = true }: { isActive?: boolean }) {
   const { wordSets, words, practiceLogs, settings, startQuiz, deduplicateWords } = useVocu();
+  return (
+    <HistoryTabInner
+      isActive={isActive}
+      wordSets={wordSets}
+      words={words}
+      practiceLogs={practiceLogs}
+      settings={settings}
+      startQuiz={startQuiz}
+      deduplicateWords={deduplicateWords}
+    />
+  );
+}
+
+const HistoryTabInner = React.memo(
+  function HistoryTabInner({
+    wordSets,
+    words,
+    practiceLogs,
+    settings,
+    startQuiz,
+    deduplicateWords,
+  }: HistoryTabInnerProps) {
 
   const [viewMode, setViewMode] = useState<'timeline' | 'word_weights'>('word_weights');
   const [logFilter, setLogFilter] = useState<'all' | 'wrong_only' | 'high_error'>('all');
@@ -599,4 +626,17 @@ export function HistoryTab() {
       )}
     </div>
   );
-}
+  },
+  (prev, next) => {
+    if (!next.isActive) return true;
+    return (
+      prev.isActive === next.isActive &&
+      prev.wordSets === next.wordSets &&
+      prev.words === next.words &&
+      prev.practiceLogs === next.practiceLogs &&
+      prev.settings === next.settings &&
+      prev.startQuiz === next.startQuiz &&
+      prev.deduplicateWords === next.deduplicateWords
+    );
+  }
+);

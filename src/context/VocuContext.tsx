@@ -1,7 +1,7 @@
 'use client';
 
 import { toTraditionalTW } from '@/lib/zhConvert';
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import {
   WordSet,
   WordItem,
@@ -1155,14 +1155,23 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         }).catch((error) => console.error('讀取題庫以更新單字引用失敗：', error));
       }
 
-      setWords((prev) => prev.filter((word) => !removeIds.has(word.id)).map((word) => {
-        const merged = mergedById.get(word.id);
-        const source = merged || word;
-        const definition = sanitizeDefinition(source.definition || '');
-        return merged || (definition && definition !== word.definition)
-          ? { ...source, ...(definition ? { definition } : {}) }
-          : word;
-      }));
+      setWords((prev) => {
+        let changed = removeIds.size > 0;
+        const next: WordItem[] = [];
+        for (const word of prev) {
+          if (removeIds.has(word.id)) continue;
+          const merged = mergedById.get(word.id);
+          const source = merged || word;
+          const definition = sanitizeDefinition(source.definition || '');
+          if (merged || (definition && definition !== word.definition)) {
+            changed = true;
+            next.push({ ...source, ...(definition ? { definition } : {}) });
+          } else {
+            next.push(word);
+          }
+        }
+        return changed ? next : prev;
+      });
       return removeIds.size;
     },
     [words]
@@ -1171,7 +1180,15 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!workspaceWordsReady || autoDedupRef.current) return;
     autoDedupRef.current = true;
-    deduplicateWords();
+    const run = () => {
+      deduplicateWords();
+    };
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      const id = (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback: (id: number) => void }).requestIdleCallback(run, { timeout: 3000 });
+      return () => (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(id);
+    }
+    const timer = setTimeout(run, 1500);
+    return () => clearTimeout(timer);
   }, [workspaceWordsReady, deduplicateWords]);
 
   const recordQuizSubmission = useCallback(
@@ -1657,46 +1674,85 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const isCloudReady = workspaceReady && quizzesReady;
+
+  const contextValue = useMemo(
+    () => ({
+      isHydrated,
+      activeTab,
+      setActiveTab,
+      wordSets,
+      words,
+      practiceLogs,
+      quizBank,
+      settings,
+      recentSetId,
+      setRecentSetId,
+      activeQuiz,
+      startQuiz,
+      closeQuiz,
+      addWordSet,
+      updateWordSet,
+      deleteWordSet,
+      splitWordSet,
+      mergeChildSets,
+      reorderWordSet,
+      addWord,
+      updateWord,
+      deleteWord,
+      batchImportWords,
+      deduplicateWords,
+      recordQuizSubmission,
+      addCustomQuizItem,
+      addCustomQuizItems,
+      updateSettings,
+      exportBackupJson,
+      importBackupJson,
+      resetToDemoData,
+      refreshFromCloud,
+      ensureWordsLoadedForSet,
+      isCloudReady,
+      workspaceSyncError,
+    }),
+    [
+      isHydrated,
+      activeTab,
+      wordSets,
+      words,
+      practiceLogs,
+      quizBank,
+      settings,
+      recentSetId,
+      activeQuiz,
+      startQuiz,
+      closeQuiz,
+      addWordSet,
+      updateWordSet,
+      deleteWordSet,
+      splitWordSet,
+      mergeChildSets,
+      reorderWordSet,
+      addWord,
+      updateWord,
+      deleteWord,
+      batchImportWords,
+      deduplicateWords,
+      recordQuizSubmission,
+      addCustomQuizItem,
+      addCustomQuizItems,
+      updateSettings,
+      exportBackupJson,
+      importBackupJson,
+      resetToDemoData,
+      refreshFromCloud,
+      ensureWordsLoadedForSet,
+      isCloudReady,
+      workspaceSyncError,
+    ]
+  );
+
   return (
-    <VocuContext.Provider
-      value={{
-        isHydrated,
-        activeTab,
-        setActiveTab,
-        wordSets,
-        words,
-        practiceLogs,
-        quizBank,
-        settings,
-        recentSetId,
-        setRecentSetId,
-        activeQuiz,
-        startQuiz,
-        closeQuiz,
-        addWordSet,
-        updateWordSet,
-        deleteWordSet,
-        splitWordSet,
-        mergeChildSets,
-        reorderWordSet,
-        addWord,
-        updateWord,
-        deleteWord,
-        batchImportWords,
-        deduplicateWords,
-        recordQuizSubmission,
-        addCustomQuizItem,
-        addCustomQuizItems,
-        updateSettings,
-        exportBackupJson,
-        importBackupJson,
-        resetToDemoData,
-        refreshFromCloud,
-        ensureWordsLoadedForSet,
-        isCloudReady: workspaceReady && quizzesReady,
-        workspaceSyncError,
-      }}
-    >
+    <VocuContext.Provider value={contextValue}>
       {children}
     </VocuContext.Provider>
   );
