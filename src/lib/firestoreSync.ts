@@ -465,6 +465,119 @@ async function updateWorkspaceMetaTransaction<T>(
   }
 }
 
+const TARGETED_BUCKET_MISMATCH_ERROR = 'TARGETED_BUCKET_MISMATCH';
+
+function findTargetedBucketWordEdits(
+  baseWords: WordItem[] | undefined,
+  nextWords: WordItem[] | undefined
+): Map<number, Map<string, { base: WordItem; next: WordItem }>> | null {
+  if (!baseWords || !nextWords || baseWords.length !== nextWords.length || baseWords.length === 0) {
+    return null;
+  }
+  const editsByBucket = new Map<number, Map<string, { base: WordItem; next: WordItem }>>();
+  for (let i = 0; i < baseWords.length; i++) {
+    const baseItem = baseWords[i];
+    const nextItem = nextWords[i];
+    if (baseItem.id !== nextItem.id) return null;
+    if (baseItem === nextItem) continue;
+    if (JSON.stringify(baseItem) === JSON.stringify(nextItem)) continue;
+    const bucketIdx = Math.floor(i / WORD_BUCKET_SIZE);
+    let bucketEdits = editsByBucket.get(bucketIdx);
+    if (!bucketEdits) {
+      bucketEdits = new Map();
+      editsByBucket.set(bucketIdx, bucketEdits);
+    }
+    bucketEdits.set(nextItem.id, { base: baseItem, next: nextItem });
+    if (editsByBucket.size > 10) return null;
+  }
+  return editsByBucket.size > 0 ? editsByBucket : null;
+}
+
+async function updateWorkspaceTargetedBucketsTransaction(
+  editsByBucket: Map<number, Map<string, { base: WordItem; next: WordItem }>>,
+  metaUpdater: (current: VocuWorkspaceDoc | null) => VocuWorkspaceDoc
+): Promise<{ ok: boolean; fallback?: boolean; error?: string }> {
+  try {
+    const workspaceRef = doc(db, WORKSPACE_COLLECTION, DEFAULT_DOC_ID);
+    const bucketColRef = collection(
+      db,
+      WORKSPACE_COLLECTION,
+      DEFAULT_DOC_ID,
+      WORD_BUCKETS_SUBCOLLECTION
+    );
+    const bucketIndices = Array.from(editsByBucket.keys());
+    const bucketRefs = bucketIndices.map((idx) => doc(bucketColRef, `bucket_${idx}`));
+
+    await runTransaction(db, async (tx) => {
+      const [workspaceSnap, ...bucketSnaps] = await Promise.all([
+        tx.get(workspaceRef),
+        ...bucketRefs.map((ref) => tx.get(ref)),
+      ]);
+      const workspaceData = workspaceSnap.exists()
+        ? (workspaceSnap.data() as VocuWorkspaceDoc)
+        : null;
+      if (!workspaceData) {
+        throw new Error(TARGETED_BUCKET_MISMATCH_ERROR);
+      }
+
+      const previousUpdatedAt = Date.parse(workspaceData.updatedAt || '');
+      const nextUpdatedAt = new Date(
+        Math.max(Date.now(), Number.isFinite(previousUpdatedAt) ? previousUpdatedAt + 1 : 0)
+      ).toISOString();
+
+      const updatedBuckets: Array<{ ref: ReturnType<typeof doc>; data: WordBucketDoc }> = [];
+      for (let b = 0; b < bucketIndices.length; b++) {
+        const bucketIdx = bucketIndices[b];
+        const snap = bucketSnaps[b];
+        if (!snap.exists()) {
+          throw new Error(TARGETED_BUCKET_MISMATCH_ERROR);
+        }
+        const bucketDoc = snap.data() as WordBucketDoc;
+        const items = Array.isArray(bucketDoc.items) ? [...bucketDoc.items] : [];
+        const edits = editsByBucket.get(bucketIdx)!;
+        for (const [wordId, { base, next }] of edits) {
+          const pos = items.findIndex((w) => w.id === wordId);
+          if (pos === -1) {
+            throw new Error(TARGETED_BUCKET_MISMATCH_ERROR);
+          }
+          const mergedWord = mergeObjectChanges(
+            base as unknown as Record<string, unknown>,
+            next as unknown as Record<string, unknown>,
+            items[pos] as unknown as Record<string, unknown>
+          );
+          if (mergedWord) {
+            items[pos] = mergedWord as unknown as WordItem;
+          }
+        }
+        updatedBuckets.push({
+          ref: bucketRefs[b],
+          data: {
+            bucketIndex: bucketDoc.bucketIndex ?? bucketIdx,
+            items,
+            updatedAt: nextUpdatedAt,
+          },
+        });
+      }
+
+      const nextMeta = metaUpdater(workspaceData);
+      const cleanData = JSON.parse(
+        JSON.stringify({ ...nextMeta, updatedAt: nextUpdatedAt, words: [] })
+      );
+      for (const { ref, data } of updatedBuckets) {
+        tx.set(ref, data);
+      }
+      tx.set(workspaceRef, cleanData);
+    });
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof Error && err.message === TARGETED_BUCKET_MISMATCH_ERROR) {
+      return { ok: false, fallback: true };
+    }
+    console.error('Firestore targeted bucket transaction error:', err);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /**
  * When a baseline is supplied, persist only the caller's changes against the
  * latest transaction snapshot. This prevents an old UI snapshot from erasing
@@ -493,6 +606,31 @@ export async function saveWorkspaceToFirestore(
       return { next, result: undefined };
     });
     return result.ok ? { ok: true } : { ok: false, error: result.error };
+  }
+
+  if (baseData) {
+    const targetedEdits = findTargetedBucketWordEdits(baseData.words, data.words);
+    if (targetedEdits) {
+      const targetedRes = await updateWorkspaceTargetedBucketsTransaction(
+        targetedEdits,
+        (current) => {
+          if (!current) return data;
+          return {
+            ...current,
+            ...data,
+            wordSets: mergeArrayChangesById(baseData.wordSets || [], data.wordSets || [], current.wordSets || []),
+            words: [],
+            practiceLogs: mergeArrayChangesById(baseData.practiceLogs || [], data.practiceLogs || [], current.practiceLogs || []),
+            quizBank: mergeArrayChangesById(baseData.quizBank || [], data.quizBank || [], current.quizBank || []),
+            settings: mergeUserSettingsChanges(baseData.settings, data.settings, current.settings),
+            updatedAt: data.updatedAt,
+          };
+        }
+      );
+      if (targetedRes.ok) return { ok: true };
+      if (!targetedRes.fallback) return { ok: false, error: targetedRes.error };
+      // Bucket indices shifted remotely; fall through to full transaction safely.
+    }
   }
 
   const result = await updateWorkspaceTransaction((current) => {

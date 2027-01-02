@@ -229,6 +229,8 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   // Serialize workspace writes: an older in-flight snapshot must never finish after a newer save.
   const workspaceSaveQueueRef = React.useRef<Promise<void>>(Promise.resolve());
   const hasPendingWorkspaceSaveRef = React.useRef(false);
+  const quizDebounceSaveRef = React.useRef(false);
+  const flushPendingSaveRef = React.useRef<(() => void) | null>(null);
   // Last confirmed cloud snapshot is the baseline for safe field-level merging.
   const persistedWorkspaceRef = React.useRef<VocuWorkspaceDoc | null>(null);
   const hasMountedRef = React.useRef(false);
@@ -436,6 +438,10 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
     lastVisibilitySyncRef.current = Date.now();
     let active = true;
     const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSaveRef.current?.();
+        return;
+      }
       if (document.visibilityState !== 'visible') return;
       if (!workspaceReadyRef.current) return;
       const now = Date.now();
@@ -593,17 +599,25 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       settings,
       updatedAt: new Date().toISOString(),
     };
-    const initialDelay = immediateSaveRef.current ? 0 : 1500;
+    const initialDelay = immediateSaveRef.current
+      ? 0
+      : quizDebounceSaveRef.current
+        ? 4000
+        : 1500;
     immediateSaveRef.current = false;
+    quizDebounceSaveRef.current = false;
     hasPendingWorkspaceSaveRef.current = true;
 
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let started = false;
     let attempt = 0;
     const retryDelays = [2000, 5000, 10000];
 
     const persist = async () => {
       if (!active) return;
+      started = true;
+      flushPendingSaveRef.current = null;
       try {
         // Queue writes in order. If this effect becomes stale while waiting, skip its snapshot.
         const saveTask = workspaceSaveQueueRef.current
@@ -636,9 +650,22 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    const flushNow = () => {
+      if (!active || started) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      void persist();
+    };
+    flushPendingSaveRef.current = flushNow;
+
     timer = setTimeout(persist, initialDelay);
     return () => {
       active = false;
+      if (flushPendingSaveRef.current === flushNow) {
+        flushPendingSaveRef.current = null;
+      }
       if (timer) clearTimeout(timer);
     };
   }, [wordSets, words, practiceLogs, settings, workspaceWordsReady, workspaceRetryToken]);
@@ -708,6 +735,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const closeQuiz = useCallback(() => {
+    flushPendingSaveRef.current?.();
     setActiveQuiz(null);
     if (typeof window !== 'undefined') {
       window.history.replaceState({ vocu: true, tab: activeTabRef.current, quiz: false }, '');
@@ -1041,7 +1069,16 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       console.error('刪除單字及關聯題庫失敗：', deleteRes.error);
       return false;
     }
-    setWords((prev) => prev.filter((word) => word.id !== id));
+    setWords((prev) => {
+      const idx = prev.findIndex((word) => word.id === id);
+      if (idx === -1) return prev;
+      const next = [...prev];
+      const last = next.pop()!;
+      if (idx < next.length) {
+        next[idx] = last;
+      }
+      return next;
+    });
     setQuizBank((prev) => prev.filter((quiz) => !referencesTargetWord(quiz)));
     return true;
   }, [words]);
@@ -1226,7 +1263,7 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
       }>
     ) => {
       isRemoteUpdateRef.current = false;
-      immediateSaveRef.current = true;
+      quizDebounceSaveRef.current = true;
       const nowIso = new Date().toISOString();
 
       // A submission can happen several times within the same millisecond
@@ -1250,7 +1287,6 @@ export function VocuProvider({ children }: { children: React.ReactNode }) {
         ...(entry.correctAnswer ? { correctAnswer: entry.correctAnswer } : {}),
       }));
 
-      immediateSaveRef.current = true;
       setPracticeLogs((prev) => [...newLogs, ...prev]);
 
       // Preserve every attempt when a batch contains the same word more than
